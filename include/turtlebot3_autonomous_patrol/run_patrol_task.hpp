@@ -21,6 +21,7 @@
 #include <system_error>
 #include <thread>
 #include <unistd.h>
+#include <vector>
 
 #include "turtlebot3_autonomous_patrol/bt_logger.hpp"
 
@@ -33,11 +34,12 @@ class RunPatrolTask : public BT::StatefulActionNode
   {
     std::string name;
     std::string executable;
+    std::string index_argument;
   };
   struct Catalogue
   {
     std::string path;
-    std::map<std::string, Task> tasks;
+    std::map<std::string, std::vector<Task>> tasks;
   };
 
 public:
@@ -63,24 +65,27 @@ public:
         for (const auto& entry : stops)
         {
           const auto stop = entry.first.as<std::string>();
-          const auto task_name = entry.second["name"].as<std::string>();
-          std::istringstream command(entry.second["executable"].as<std::string>());
-          std::string package, executable, extra;
-          if (stop.empty() || task_name.empty() || !(command >> package >> executable) ||
-              (command >> extra) || !is_component(package) || !is_component(executable))
+          const auto& configured = entry.second;
+          if (stop.empty() || (!configured.IsMap() && !configured.IsSequence()))
           {
-            throw BT::RuntimeError("Invalid patrol task at ", stop, ": expected a name and 'package executable'");
+            throw BT::RuntimeError("Expected a task mapping or list at patrol stop ", stop);
           }
-          std::filesystem::path prefix;
-          ament_index_cpp::get_package_prefix(package, prefix);
-          const auto path = prefix / "lib" / package / executable;
-          if (::access(path.c_str(), X_OK) != 0 || !std::filesystem::is_regular_file(path))
-          {
-            throw BT::RuntimeError("Patrol task executable is not available: ", path.string());
-          }
-          if (!catalogue_->tasks.emplace(stop, Task{task_name, path.string()}).second)
+          const auto [stored, inserted] = catalogue_->tasks.try_emplace(stop);
+          if (!inserted)
           {
             throw BT::RuntimeError("Duplicate patrol task stop: ", stop);
+          }
+          auto& tasks = stored->second;
+          if (configured.IsMap())
+          {
+            tasks.push_back(load_task(configured, stop, ""));
+          }
+          else
+          {
+            for (std::size_t i = 0; i < configured.size(); ++i)
+            {
+              tasks.push_back(load_task(configured[i], stop, std::to_string(i + 1)));
+            }
           }
         }
       }
@@ -109,25 +114,14 @@ public:
       throw BT::RuntimeError("RunPatrolTask requires a stop");
     }
     const auto entry = catalogue_->tasks.find(stop_);
-    if (entry == catalogue_->tasks.end())
+    if (entry == catalogue_->tasks.end() || entry->second.empty())
     {
       return BT::NodeStatus::SUCCESS;
     }
 
-    task_name_ = entry->second.name;
-    try
-    {
-      start_process(entry->second.executable);
-    }
-    catch (const std::system_error& error)
-    {
-      BTLogger::log("RunPatrolTask: could not start " + task_name_ + " — " + error.what());
-      return BT::NodeStatus::FAILURE;
-    }
-    buffer_.clear();
-    deadline_ = Clock::now() + std::chrono::minutes(5);
-    BTLogger::log("RunPatrolTask: running " + task_name_ + " at " + stop_);
-    return BT::NodeStatus::RUNNING;
+    tasks_ = &entry->second;
+    task_index_ = 0;
+    return start_next_task();
   }
 
   BT::NodeStatus onRunning() override
@@ -141,6 +135,11 @@ public:
       finish_output();
       if (WIFEXITED(status) && WEXITSTATUS(status) == 0)
       {
+        ++task_index_;
+        if (task_index_ < tasks_->size())
+        {
+          return start_next_task();
+        }
         return BT::NodeStatus::SUCCESS;
       }
       if (!WIFEXITED(status) || WEXITSTATUS(status) == motion_stop_unconfirmed_exit_code)
@@ -181,6 +180,51 @@ public:
 private:
   static constexpr int motion_stop_unconfirmed_exit_code = 3;
 
+  static Task load_task(const YAML::Node& task, const std::string& stop,
+                        const std::string& index)
+  {
+    if (!task.IsMap())
+    {
+      throw BT::RuntimeError("Expected a task mapping at patrol stop ", stop, " entry ", index);
+    }
+    const auto task_name = task["name"].as<std::string>();
+    std::istringstream command(task["executable"].as<std::string>());
+    std::string package, executable, extra;
+    if (task_name.empty() || !(command >> package >> executable) ||
+        (command >> extra) || !is_component(package) || !is_component(executable))
+    {
+      throw BT::RuntimeError("Invalid patrol task at ", stop, ": expected a name and 'package executable'");
+    }
+    std::filesystem::path prefix;
+    ament_index_cpp::get_package_prefix(package, prefix);
+    const auto path = prefix / "lib" / package / executable;
+    if (::access(path.c_str(), X_OK) != 0 || !std::filesystem::is_regular_file(path))
+    {
+      throw BT::RuntimeError("Patrol task executable is not available: ", path.string());
+    }
+    return {task_name, path.string(), index};
+  }
+
+  BT::NodeStatus start_next_task()
+  {
+    const auto& task = (*tasks_)[task_index_];
+    task_name_ = task.name;
+    try
+    {
+      start_process(task.executable, task.index_argument);
+    }
+    catch (const std::system_error& error)
+    {
+      BTLogger::log("RunPatrolTask: could not start " + task_name_ + " — " + error.what());
+      return BT::NodeStatus::FAILURE;
+    }
+    buffer_.clear();
+    deadline_ = Clock::now() + std::chrono::minutes(5);
+    BTLogger::log("RunPatrolTask: running " + task_name_ + " at " + stop_ + " (" +
+                  std::to_string(task_index_ + 1) + "/" + std::to_string(tasks_->size()) + ")");
+    return BT::NodeStatus::RUNNING;
+  }
+
   static bool is_component(const std::string& name)
   {
     return name != "." && name != ".." && name.find_first_of("/\\") == std::string::npos;
@@ -194,7 +238,7 @@ private:
     }
   }
 
-  void start_process(std::string executable)
+  void start_process(std::string executable, std::string index)
   {
     int pipe_fds[2];
     if (::pipe2(pipe_fds, O_CLOEXEC) != 0)
@@ -219,7 +263,8 @@ private:
       attributes_ready = true;
       check_system(posix_spawnattr_setpgroup(&attributes, 0), "set process group");
       check_system(posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETPGROUP), "set spawn flags");
-      char* argv[] = {executable.data(), catalogue_->path.data(), stop_.data(), nullptr};
+      char* argv[] = {executable.data(), catalogue_->path.data(), stop_.data(),
+                      index.empty() ? nullptr : index.data(), nullptr};
       check_system(posix_spawn(&child_, executable.c_str(), &actions, &attributes, argv, environ),
                    "posix_spawn");
     }
@@ -383,6 +428,8 @@ private:
 
   BT::Blackboard::Ptr blackboard_;
   std::shared_ptr<Catalogue> catalogue_;
+  const std::vector<Task>* tasks_{nullptr};
+  std::size_t task_index_{0};
   std::string stop_, task_name_, buffer_;
   bool discard_line_{false};
   Clock::time_point deadline_{};
