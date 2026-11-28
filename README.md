@@ -177,7 +177,10 @@ stops:
       use_sim_time: true
 ```
 
-**Tip:** see custom rotation script - [patrol_rotate_at_stop.py](https://github.com/slgrobotics/articubot_one/blob/lyrical/scripts/patrol_rotate_at_stop.py)
+> **Tip:** see custom scripts:
+> - rotation - [patrol_rotate_at_stop.py](https://github.com/slgrobotics/articubot_one/blob/lyrical/scripts/patrol_rotate_at_stop.py)
+> - wait - [patrol_wait_at_stop.py](https://github.com/slgrobotics/articubot_one/blob/lyrical/scripts/patrol_wait_at_stop.py)
+> - configuration example - [patrol_four_rooms_sim.tasks.yaml](https://github.com/slgrobotics/articubot_one/blob/lyrical/robots/seggy/config/patrol_four_rooms_sim.tasks.yaml)
 
 The commander resolves `executable` as `package executable` in the sourced ROS workspace. For a task list it passes the absolute catalogue path, stop key, and one-based task index as three positional arguments. It runs the entries in YAML order and waits for each one to exit successfully before starting the next. A legacy single-task mapping still receives only the catalogue path and stop key. The example's rotation fields belong to the script. The commander uses the stop key, `name`, `executable`, and optional `enforce_monitoring_timeout`.
 
@@ -188,6 +191,12 @@ For progress reporting, print one JSON object per stdout line. The commander acc
 ```
 
 The process exit status determines success. Exit code `0` means success, and the XML example skips the remaining tasks at that stop and advances after an ordinary task failure. By default, the commander enforces a five-minute watchdog per task. Set `enforce_monitoring_timeout: false` on an individual task to allow longer runs. The commander still monitors process exit and sends `SIGTERM` on interruption, including when the battery gate starts docking. The watchdog setting leaves the script’s own timeout in effect. Motion tasks should stop and confirm that motion has ceased before exiting, use `130` for a clean cancellation, and use `3` if they cannot confirm a stop. Patrol holds for inspection if the task cannot stop cleanly.
+
+> **Note:** Keep Nav2 actions under Patrol Commander’s ownership and give *at_stop tasks* control of local operations such as rotating, moving an arm, or reading sensors (no Nav2 calls).
+> That keeps navigation and docking under the same supervisor when low battery interrupts a task.
+>
+> Local non-Nav2 motion still needs a cancellation contract. A wheel task should stop publishing motion commands, send zero velocity, and confirm the robot has stopped before docking or navigation starts.
+> An arm task that sends a ROS action should cancel the goal and wait for a terminal result. The risk applies to any action server that can keep moving after the task process exits.
 
 ## Three patterns worth stealing
 
