@@ -35,6 +35,7 @@ class RunPatrolTask : public BT::StatefulActionNode
     std::string name;
     std::string executable;
     std::string index_argument;
+    bool enforce_monitoring_timeout;
   };
   struct Catalogue
   {
@@ -164,7 +165,7 @@ public:
       BTLogger::log("RunPatrolTask: could not supervise " + task_name_ + " — " + error);
       return BT::NodeStatus::FAILURE;
     }
-    if (Clock::now() >= deadline_)
+    if ((*tasks_)[task_index_].enforce_monitoring_timeout && Clock::now() >= deadline_)
     {
       BTLogger::log("RunPatrolTask: timed out waiting for " + task_name_);
       return stop_task() ? BT::NodeStatus::FAILURE : BT::NodeStatus::RUNNING;
@@ -202,7 +203,9 @@ private:
     {
       throw BT::RuntimeError("Patrol task executable is not available: ", path.string());
     }
-    return {task_name, path.string(), index};
+    const auto monitoring_timeout = task["enforce_monitoring_timeout"];
+    return {task_name, path.string(), index,
+            monitoring_timeout ? monitoring_timeout.as<bool>() : true};
   }
 
   BT::NodeStatus start_next_task()
@@ -221,7 +224,8 @@ private:
     buffer_.clear();
     deadline_ = Clock::now() + std::chrono::minutes(5);
     BTLogger::log("RunPatrolTask: running " + task_name_ + " at " + stop_ + " (" +
-                  std::to_string(task_index_ + 1) + "/" + std::to_string(tasks_->size()) + ")");
+                  std::to_string(task_index_ + 1) + "/" + std::to_string(tasks_->size()) + ")" +
+                  (task.enforce_monitoring_timeout ? "" : " — monitoring timeout disabled"));
     return BT::NodeStatus::RUNNING;
   }
 

@@ -179,7 +179,7 @@ stops:
 
 **Tip:** see custom rotation script - [patrol_rotate_at_stop.py](https://github.com/slgrobotics/articubot_one/blob/lyrical/scripts/patrol_rotate_at_stop.py)
 
-The commander resolves `executable` as `package executable` in the sourced ROS workspace. For a task list it passes the absolute catalogue path, stop key, and one-based task index as three positional arguments. It runs the entries in YAML order and waits for each one to exit successfully before starting the next. A legacy single-task mapping still receives only the catalogue path and stop key. The example's rotation fields belong to the script. The commander only uses the stop key, `name`, and `executable`.
+The commander resolves `executable` as `package executable` in the sourced ROS workspace. For a task list it passes the absolute catalogue path, stop key, and one-based task index as three positional arguments. It runs the entries in YAML order and waits for each one to exit successfully before starting the next. A legacy single-task mapping still receives only the catalogue path and stop key. The example's rotation fields belong to the script. The commander uses the stop key, `name`, `executable`, and optional `enforce_monitoring_timeout`.
 
 For progress reporting, print one JSON object per stdout line. The commander accepts version 1 of `patrol_task_start`, `patrol_task_progress`, and `patrol_task_finish` for the active stop. It forwards the decoded `log` text to `/bt_log` with a `RunPatrolTask:` prefix.
 
@@ -187,7 +187,7 @@ For progress reporting, print one JSON object per stdout line. The commander acc
 {"event":"patrol_task_progress","version":1,"stop":"south_yard","name":"Rotate once left","elapsed_s":20.0,"eta_s":2,"percent_complete":93.2,"log":"Rotated 335.5° of 360°"}
 ```
 
-The process exit status determines success. Exit code `0` means success, and the XML example skips the remaining tasks at that stop and advances after an ordinary task failure. On interruption or after a five-minute timeout, the commander sends `SIGTERM` and waits for the task to exit. Motion tasks should stop and confirm that motion has ceased before exiting, use `130` for a clean cancellation, and use `3` if they cannot confirm a stop. Patrol holds for inspection if the task cannot stop cleanly.
+The process exit status determines success. Exit code `0` means success, and the XML example skips the remaining tasks at that stop and advances after an ordinary task failure. By default, the commander enforces a five-minute watchdog per task. Set `enforce_monitoring_timeout: false` on an individual task to allow longer runs. The commander still monitors process exit and sends `SIGTERM` on interruption, including when the battery gate starts docking. The watchdog setting leaves the script’s own timeout in effect. Motion tasks should stop and confirm that motion has ceased before exiting, use `130` for a clean cancellation, and use `3` if they cannot confirm a stop. Patrol holds for inspection if the task cannot stop cleanly.
 
 ## Three patterns worth stealing
 
