@@ -66,16 +66,16 @@ public:
     return {BT::InputPort<std::string>("stops", "Stop IDs in route order")};
   }
 
-  void poll_request(bool task_stop_unconfirmed)
+  void poll_request(const std::string& motion_hold)
   {
     std::lock_guard<std::mutex> lock(mutex_);
     if (request_ && request_->is_canceling())
     {
       finish("restart canceled before handoff", false);
     }
-    else if (request_ && task_stop_unconfirmed && !cancel_requested_)
+    else if (request_ && !motion_hold.empty() && !cancel_requested_)
     {
-      finish("stop-task motion stop was not confirmed", false);
+      finish(motion_hold, false);
     }
   }
 
@@ -147,7 +147,7 @@ public:
         std::lock_guard<std::mutex> lock(mutex_);
         finish("Nav2 accepted the patrol goal for " + stops_[index_], true);
       }
-      else if (status != BT::NodeStatus::RUNNING || Clock::now() >= departure_deadline_)
+      else if (departure_failed(status))
       {
         haltChild(index_);
         std::lock_guard<std::mutex> lock(mutex_);
@@ -177,6 +177,17 @@ public:
   }
 
 private:
+  bool departure_failed(BT::NodeStatus status)
+  {
+    bool preparing = false;
+    (void)config().blackboard->get("patrol_preparation_running", preparing);
+    if (preparing)
+    {
+      departure_deadline_ = Clock::now() + std::chrono::seconds(30);
+    }
+    return status != BT::NodeStatus::RUNNING || Clock::now() >= departure_deadline_;
+  }
+
   // Called with the action mutex held.
   void feedback(const std::string& stage)
   {

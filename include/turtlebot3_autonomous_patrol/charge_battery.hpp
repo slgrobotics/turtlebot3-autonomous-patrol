@@ -27,6 +27,7 @@
 #include <std_msgs/msg/bool.hpp>
 #include <yaml-cpp/yaml.h>
 #include "turtlebot3_autonomous_patrol/bt_logger.hpp"
+#include "turtlebot3_autonomous_patrol/motion_preparation.hpp"
 #include "turtlebot3_autonomous_patrol/patrol_navigation.hpp"
 
 class ChargeBattery : public BT::StatefulActionNode
@@ -63,7 +64,7 @@ class ChargeBattery : public BT::StatefulActionNode
 
 public:
   ChargeBattery(const std::string& name, const BT::NodeConfiguration& config)
-    : BT::StatefulActionNode(name, config)
+    : BT::StatefulActionNode(name, config), preparation_(config)
   {
     const auto node = config.blackboard->get<rclcpp::Node::SharedPtr>("node");
     BTLogger::init(node);
@@ -171,6 +172,7 @@ public:
 
   void onHalted() override
   {
+    preparation_.halt();
     cancel(plan_client_, plan_);
     cancel(dock_client_, dock_);
     cancel(navigate_client_, pre_stage_);
@@ -494,6 +496,7 @@ private:
 
   BT::NodeStatus hold(const std::string& reason)
   {
+    preparation_.halt();
     cancel(plan_client_, plan_);
     cancel(dock_client_, dock_);
     cancel(navigate_client_, pre_stage_);
@@ -560,6 +563,10 @@ private:
       return hold("/navigate_to_pose unavailable for docking pre-staging");
     }
 
+    if (!preparation_.ready())
+    {
+      return BT::NodeStatus::RUNNING;
+    }
     Navigate::Goal goal;
     goal.pose = pose_at("map", retry_pose[0], retry_pose[1], retry_pose[2]);
     send(navigate_client_, goal, pre_stage_);
@@ -621,6 +628,10 @@ private:
     const bool undock_ready = undock_client_->action_server_is_ready();
     if (dock_ready && undock_ready && recharge_ready)
     {
+      if (!preparation_.ready())
+      {
+        return BT::NodeStatus::RUNNING;
+      }
       Dock::Goal goal;
       goal.use_dock_id = true;
       goal.dock_id = candidate().id;
@@ -813,6 +824,10 @@ private:
   {
     if (undock_client_->action_server_is_ready())
     {
+      if (!preparation_.ready())
+      {
+        return BT::NodeStatus::RUNNING;
+      }
       Undock::Goal goal;
       send(undock_client_, goal, undock_);
       phase_ = Phase::Undock;
@@ -876,6 +891,7 @@ private:
     }
   }
 
+  MotionPreparation preparation_;
   std::shared_ptr<PatrolNavigation> patrol_navigation_;
   Strategy strategy_{Strategy::Priority};
   bool simulate_recharge_{false};

@@ -75,6 +75,12 @@ public:
       });
   }
 
+  bool has_reading()
+  {
+    std::lock_guard<std::mutex> lock(battery_mutex_);
+    return received_battery_;
+  }
+
   BT::NodeStatus tick() override
   {
     float level;

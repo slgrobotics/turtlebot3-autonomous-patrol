@@ -12,6 +12,7 @@
 #include <nav2_msgs/action/navigate_to_pose.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include "turtlebot3_autonomous_patrol/bt_logger.hpp"
+#include "turtlebot3_autonomous_patrol/motion_preparation.hpp"
 #include "turtlebot3_autonomous_patrol/patrol_navigation.hpp"
 
 class ApproachObject : public BT::StatefulActionNode
@@ -21,7 +22,7 @@ public:
   using GoalHandle = rclcpp_action::ClientGoalHandle<NavigateToPose>;
 
   ApproachObject(const std::string& name, const BT::NodeConfiguration& config)
-    : BT::StatefulActionNode(name, config)
+    : BT::StatefulActionNode(name, config), preparation_(config)
   {
     node_ = config.blackboard->get<rclcpp::Node::SharedPtr>("node");
     BTLogger::init(node_);
@@ -41,16 +42,22 @@ public:
 
   BT::NodeStatus onStart() override
   {
-    geometry_msgs::msg::PoseStamped target;
-    if (!getInput<geometry_msgs::msg::PoseStamped>("target_pose", target))
+    if (!getInput<geometry_msgs::msg::PoseStamped>("target_pose", target_))
     {
       // no pose on blackboard — fail cleanly instead of crashing the tree
       BTLogger::log("ApproachObject: no target_pose set — skipping");
       return BT::NodeStatus::FAILURE;
     }
 
+    preparing_ = true;
+    return onRunning();
+  }
+
+private:
+  BT::NodeStatus start_motion()
+  {
     auto goal_msg = NavigateToPose::Goal();
-    goal_msg.pose = target;
+    goal_msg.pose = target_;
     goal_msg.pose.pose.position.x -= 0.5;  // stop 0.5m short of the object
     goal_msg.pose.header.frame_id = "map";
 
@@ -67,8 +74,19 @@ public:
     return BT::NodeStatus::RUNNING;
   }
 
+public:
   BT::NodeStatus onRunning() override
   {
+    if (preparing_)
+    {
+      if (!preparation_.ready())
+      {
+        return BT::NodeStatus::RUNNING;
+      }
+      preparing_ = false;
+      return start_motion();
+    }
+
     // phase 1: goal acceptance
     if (goal_future_.valid() &&
         goal_future_.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready)
@@ -109,6 +127,7 @@ public:
 
   void onHalted() override
   {
+    preparation_.halt();
     navigation_->cancel(action_client_, goal_future_, goal_handle_, result_future_);
     if (rclcpp::ok())
     {
@@ -118,6 +137,9 @@ public:
 
 private:
   std::shared_ptr<PatrolNavigation> navigation_;
+  MotionPreparation preparation_;
+  geometry_msgs::msg::PoseStamped target_;
+  bool preparing_{false};
   rclcpp::Node::SharedPtr node_;
   rclcpp_action::Client<NavigateToPose>::SharedPtr action_client_;
   std::shared_future<GoalHandle::SharedPtr> goal_future_;

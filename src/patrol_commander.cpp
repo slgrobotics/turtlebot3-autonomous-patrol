@@ -20,6 +20,7 @@
 
 #include <rclcpp/rclcpp.hpp>
 #include <behaviortree_cpp/bt_factory.h>
+#include <algorithm>
 #include <thread>
 
 #include "turtlebot3_autonomous_patrol/check_battery.hpp"
@@ -83,15 +84,23 @@ int main(int argc, char** argv)
   RCLCPP_INFO(node->get_logger(), "Patrol tree loaded from %s", xml_path.c_str());
   BTLogger::log("======== Started Patrol Commander. Patrol tree loaded from " + xml_path);
 
-  // tick the tree at 10 Hz — patrol starts immediately
+  // Tick the tree at 10 Hz once the startup prerequisites are satisfied.
   // try/catch prevents one bad node from crashing the whole commander
   std::vector<PatrolRoute*> routes;
-  tree.applyVisitor([&routes](BT::TreeNode* bt_node) {
+  std::vector<CheckBattery*> battery_checks;
+  tree.applyVisitor([&](BT::TreeNode* bt_node) {
     if (auto* route = dynamic_cast<PatrolRoute*>(bt_node))
     {
       routes.push_back(route);
     }
+    if (auto* battery = dynamic_cast<CheckBattery*>(bt_node))
+    {
+      battery_checks.push_back(battery);
+    }
   });
+  // Avoid starting a stow for patrol before the first reading can select docking.
+  const bool wait_for_battery = node->has_parameter("require_nav2_preparation") &&
+    node->get_parameter("require_nav2_preparation").as_bool();
   const auto navigation = PatrolNavigation::get(blackboard);
   rclcpp::Rate rate(10);
   while (rclcpp::ok())
@@ -101,13 +110,24 @@ int main(int argc, char** argv)
       navigation->stop_state();
       bool stop_unconfirmed = false;
       (void)blackboard->get("patrol_task_stop_unconfirmed", stop_unconfirmed);
+      bool preparation_failed = false;
+      (void)blackboard->get("patrol_preparation_failed", preparation_failed);
+      const std::string motion_hold = stop_unconfirmed ? "stop-task motion stop was not confirmed" :
+        preparation_failed ? "preparation task failed" : "";
       for (auto* route : routes)
       {
-        route->poll_request(stop_unconfirmed);
+        route->poll_request(motion_hold);
       }
-      if (!stop_unconfirmed)
+      const bool have_battery = !wait_for_battery ||
+        std::all_of(battery_checks.begin(), battery_checks.end(),
+          [](CheckBattery* check) { return check->has_reading(); });
+      if (motion_hold.empty() && have_battery)
       {
         tree.tickOnce();
+      }
+      else if (!have_battery)
+      {
+        BTLogger::log("CheckBattery: waiting for a valid battery reading before arm preparation");
       }
     }
     catch (const BT::BehaviorTreeException& e)

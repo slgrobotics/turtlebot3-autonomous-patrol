@@ -16,7 +16,10 @@ find_package(nlohmann_json REQUIRED)
 find_package(yaml_cpp_vendor REQUIRED)
 find_package(yaml-cpp REQUIRED)
 find_package(rosidl_default_generators REQUIRED)
-rosidl_generate_interfaces(${PROJECT_NAME} "action/RestartPatrol.action")
+rosidl_generate_interfaces(${PROJECT_NAME}
+  "action/RestartPatrol.action"
+  "action/MockArmOperation.action"
+)
 rosidl_get_typesupport_target(patrol_typesupport ${PROJECT_NAME} rosidl_typesupport_cpp)
 ament_export_dependencies(rosidl_default_runtime)
 
@@ -74,6 +77,10 @@ install(TARGETS patrol_bt_nodes patrol_commander
   ARCHIVE DESTINATION lib
   LIBRARY DESTINATION lib
   RUNTIME DESTINATION lib/${PROJECT_NAME}
+)
+
+install(PROGRAMS scripts/patrol_mock_arm.py
+  DESTINATION lib/${PROJECT_NAME}
 )
 
 ament_package()

@@ -108,6 +108,12 @@ public:
     return {BT::InputPort<std::string>("stop", "Stop key in the patrol task catalogue")};
   }
 
+  std::size_t task_count(const std::string& stop) const
+  {
+    const auto entry = catalogue_->tasks.find(stop);
+    return entry == catalogue_->tasks.end() ? 0 : entry->second.size();
+  }
+
   BT::NodeStatus onStart() override
   {
     if (!getInput<std::string>("stop", stop_))

@@ -25,6 +25,7 @@
 #include <tf2/utils.hpp>
 #include <tf2_ros/transform_listener.hpp>
 #include "turtlebot3_autonomous_patrol/bt_logger.hpp"
+#include "turtlebot3_autonomous_patrol/motion_preparation.hpp"
 #include "turtlebot3_autonomous_patrol/patrol_navigation.hpp"
 
 class NavigateToRoom : public BT::StatefulActionNode
@@ -53,7 +54,7 @@ private:
 
 public:
   NavigateToRoom(const std::string& name, const BT::NodeConfiguration& config)
-    : BT::StatefulActionNode(name, config)
+    : BT::StatefulActionNode(name, config), preparation_(config)
   {
     node_ = config.blackboard->get<rclcpp::Node::SharedPtr>("node");
     BTLogger::init(node_);
@@ -79,6 +80,13 @@ public:
 
   // first tick: read coordinates, build goal, send to Nav2
   BT::NodeStatus onStart() override
+  {
+    preparing_ = true;
+    return onRunning();
+  }
+
+private:
+  BT::NodeStatus start_motion()
   {
     if (!getInput<double>("x", goal_x_) || !getInput<double>("y", goal_y_))
     {
@@ -123,8 +131,19 @@ public:
   }
 
   // subsequent ticks: poll goal acceptance (phase 1) then result (phase 2)
+public:
   BT::NodeStatus onRunning() override
   {
+    if (preparing_)
+    {
+      if (!preparation_.ready())
+      {
+        return BT::NodeStatus::RUNNING;
+      }
+      preparing_ = false;
+      return start_motion();
+    }
+
     // phase 1: wait for goal acceptance
     if (goal_future_.valid() &&
         goal_future_.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready)
@@ -182,6 +201,7 @@ public:
   // tree preempted us (e.g. object detected mid-drive) — cancel the Nav2 goal
   void onHalted() override
   {
+    preparation_.halt();
     navigation_->cancel(action_client_, goal_future_, goal_handle_, result_future_);
     if (rclcpp::ok())
     {
@@ -268,6 +288,8 @@ private:
   std::chrono::steady_clock::time_point running_since_;
   std::chrono::minutes last_logged_minute_{0};
   std::shared_ptr<PatrolNavigation> navigation_;
+  MotionPreparation preparation_;
+  bool preparing_{false};
   rclcpp::Node::SharedPtr node_;
   rclcpp_action::Client<NavigateToPose>::SharedPtr action_client_;
   std::shared_future<GoalHandle::SharedPtr> goal_future_;

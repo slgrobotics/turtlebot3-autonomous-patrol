@@ -11,12 +11,13 @@
 #include <chrono>
 #include <cmath>
 #include "turtlebot3_autonomous_patrol/bt_logger.hpp"
+#include "turtlebot3_autonomous_patrol/motion_preparation.hpp"
 
 class RecoveryRotate : public BT::StatefulActionNode
 {
 public:
   RecoveryRotate(const std::string& name, const BT::NodeConfiguration& config)
-    : BT::StatefulActionNode(name, config),
+    : BT::StatefulActionNode(name, config), preparation_(config),
       angular_speed_(1.0),
       rotation_duration_(2.0 * M_PI)  // 6.28s for 360 degrees at 1.0 rad/s
   {
@@ -33,6 +34,13 @@ public:
   // first tick: start the spin
   BT::NodeStatus onStart() override
   {
+    preparing_ = true;
+    return onRunning();
+  }
+
+private:
+  BT::NodeStatus start_motion()
+  {
     start_time_ = std::chrono::steady_clock::now();
 
     auto msg = geometry_msgs::msg::Twist();
@@ -44,8 +52,19 @@ public:
   }
 
   // subsequent ticks: keep publishing and check if 360 degrees done
+public:
   BT::NodeStatus onRunning() override
   {
+    if (preparing_)
+    {
+      if (!preparation_.ready())
+      {
+        return BT::NodeStatus::RUNNING;
+      }
+      preparing_ = false;
+      return start_motion();
+    }
+
     auto elapsed = std::chrono::steady_clock::now() - start_time_;
     double seconds = std::chrono::duration<double>(elapsed).count();
 
@@ -68,12 +87,15 @@ public:
   // tree preempted — stop the robot immediately
   void onHalted() override
   {
+    preparation_.halt();
     auto msg = geometry_msgs::msg::Twist();
     publisher_->publish(msg);
     BTLogger::log("RecoveryRotate: halted");
   }
 
 private:
+  MotionPreparation preparation_;
+  bool preparing_{false};
   rclcpp::Node::SharedPtr node_;
   rclcpp::Publisher<geometry_msgs::msg::Twist>::SharedPtr publisher_;
   std::chrono::steady_clock::time_point start_time_;
