@@ -5,6 +5,8 @@
 #include <chrono>
 #include <cmath>
 #include <cstdint>
+#include <random>
+#include <unordered_set>
 #include <memory>
 #include <mutex>
 #include <stdexcept>
@@ -14,6 +16,8 @@
 #include <vector>
 
 #include <behaviortree_cpp/action_node.h>
+#include <geometry_msgs/msg/pose_stamped.hpp>
+#include <nav2_msgs/action/compute_path_to_pose.hpp>
 #include <nav2_msgs/action/dock_robot.hpp>
 #include <nav2_msgs/action/navigate_to_pose.hpp>
 #include <nav2_msgs/action/undock_robot.hpp>
@@ -21,10 +25,12 @@
 #include <rclcpp_action/rclcpp_action.hpp>
 #include <sensor_msgs/msg/battery_state.hpp>
 #include <std_msgs/msg/bool.hpp>
+#include <yaml-cpp/yaml.h>
 #include "turtlebot3_autonomous_patrol/bt_logger.hpp"
 
 class ChargeBattery : public BT::StatefulActionNode
 {
+  using Plan = nav2_msgs::action::ComputePathToPose;
   using Dock = nav2_msgs::action::DockRobot;
   using Navigate = nav2_msgs::action::NavigateToPose;
   using Undock = nav2_msgs::action::UndockRobot;
@@ -46,6 +52,14 @@ class ChargeBattery : public BT::StatefulActionNode
     std::uint16_t retries = 0;
   };
 
+  struct Candidate
+  {
+    std::string id;
+    std::int64_t max_retries{0};
+    std::vector<double> retry_pose;
+    geometry_msgs::msg::PoseStamped staging_pose;
+  };
+
 public:
   ChargeBattery(const std::string& name, const BT::NodeConfiguration& config)
     : BT::StatefulActionNode(name, config)
@@ -53,29 +67,27 @@ public:
     const auto node = config.blackboard->get<rclcpp::Node::SharedPtr>("node");
     BTLogger::init(node);
 
-    dock_id_ = parameter(node, "dock_id", std::string{});
-    max_dock_retries_ = parameter(node, "max_dock_retries", std::int64_t{0});
-    retry_pose_ = parameter(node, "dock_retry_pose", std::vector<double>{});
-    if (max_dock_retries_ < 0)
+    const auto docks_file = parameter(node, "patrol_docks_file", std::string{});
+    if (!docks_file.empty())
     {
-      throw std::invalid_argument("max_dock_retries must be nonnegative");
+      load_docks(docks_file);
     }
-    if (!retry_pose_.empty() && (retry_pose_.size() != 3 ||
-        !std::isfinite(retry_pose_[0]) || !std::isfinite(retry_pose_[1]) ||
-        !std::isfinite(retry_pose_[2])))
-    {
-      throw std::invalid_argument("dock_retry_pose must be empty or [x, y, yaw] in the map frame");
-    }
-    if (max_dock_retries_ > 0 && !retry_pose_.empty())
+    if (std::any_of(candidates_.begin(), candidates_.end(), [](const Candidate& dock) {
+          return dock.max_retries > 0 && !dock.retry_pose.empty();
+        }))
     {
       navigate_client_ = rclcpp_action::create_client<Navigate>(node, "/navigate_to_pose");
+    }
+    if (strategy_ == Strategy::Closest)
+    {
+      plan_client_ = rclcpp_action::create_client<Plan>(node, "/compute_path_to_pose");
     }
     full_threshold_ = static_cast<float>(parameter(node, "full_battery_threshold", 1.0));
     if (!std::isfinite(full_threshold_) || full_threshold_ <= 0 || full_threshold_ > 1)
     {
       throw std::invalid_argument("full_battery_threshold must be in (0, 1]");
     }
-    if (parameter(node, "simulate_dock_recharge", false))
+    if (simulate_recharge_)
     {
       if (!parameter(node, "use_sim_time", false))
       {
@@ -98,16 +110,29 @@ public:
 
   BT::NodeStatus onStart() override
   {
-    if (dock_id_.empty())
+    if (candidates_.empty())
     {
-      return hold("set the dock_id parameter to enable docking");
+      return hold("set patrol_docks_file to enable docking");
     }
-    dock_retries_ = 0;
-    rejection_delay_ = std::chrono::seconds(2);
-    phase_ = Phase::WaitForDock;
-    deadline_ = Clock::now() + std::chrono::seconds(20);
-    BTLogger::log("ChargeBattery: waiting for /dock_robot (" + dock_id_ + ")");
-    return BT::NodeStatus::RUNNING;
+    failure_after_recharge_stop_.clear();
+    order_.clear();
+    candidate_index_ = 0;
+    planning_index_ = 0;
+    if (strategy_ == Strategy::Closest)
+    {
+      phase_ = Phase::Plan;
+      deadline_ = Clock::now();
+      return BT::NodeStatus::RUNNING;
+    }
+    for (std::size_t i = 0; i < candidates_.size(); ++i)
+    {
+      order_.emplace_back(0.0, i);
+    }
+    if (strategy_ == Strategy::Random)
+    {
+      std::shuffle(order_.begin(), order_.end(), random_);
+    }
+    return select_candidate();
   }
 
   BT::NodeStatus onRunning() override
@@ -116,6 +141,7 @@ public:
     {
       switch (phase_)
       {
+        case Phase::Plan: return plan_candidates();
         case Phase::WaitForDock: return start_docking();
         case Phase::Dock: return check_docking();
         case Phase::RetryRejected:
@@ -143,6 +169,7 @@ public:
 
   void onHalted() override
   {
+    cancel(plan_client_, plan_);
     cancel(dock_client_, dock_);
     cancel(navigate_client_, pre_stage_);
     cancel(undock_client_, undock_);
@@ -152,7 +179,7 @@ public:
 
 private:
   enum class Phase {
-    WaitForDock, Dock, RetryRejected, Retry, PreStage, Charge, StopRecharge, WaitForUndock, Undock, Hold
+    Plan, WaitForDock, Dock, RetryRejected, Retry, PreStage, Charge, StopRecharge, WaitForUndock, Undock, Hold
   };
 
   template<class T>
@@ -160,6 +187,209 @@ private:
   {
     return node->has_parameter(name) ? node->get_parameter(name).get_value<T>()
                                      : node->declare_parameter<T>(name, fallback);
+  }
+
+  enum class Strategy { Priority, Random, Closest };
+
+  void load_docks(const std::string& path)
+  {
+    const auto config = YAML::LoadFile(path)["docks"];
+    const auto selection = config["dock_selection_strategy"];
+    const auto strategy = selection ? selection.as<std::string>() : "priority";
+    if (strategy == "random")
+    {
+      strategy_ = Strategy::Random;
+    }
+    else if (strategy == "closest")
+    {
+      strategy_ = Strategy::Closest;
+    }
+    else if (strategy != "priority")
+    {
+      throw std::invalid_argument("Unknown dock_selection_strategy: " + strategy);
+    }
+
+    const auto simulate = config["simulate_dock_recharge"];
+    simulate_recharge_ = simulate && simulate.as<bool>();
+    const auto catalogue = YAML::LoadFile(config["docking_catalogue"].as<std::string>())
+      ["dock_detector"]["ros__parameters"];
+    const auto ids = catalogue["dock_ids"].as<std::vector<std::string>>();
+    const auto frame = catalogue["expected_frame"].as<std::string>("map");
+    double staging_offset = 0.0;
+    double staging_yaw_offset = 0.0;
+    if (strategy_ == Strategy::Closest)
+    {
+      const auto settings = YAML::LoadFile(config["docking_params_file"].as<std::string>())
+        ["docking_server"]["ros__parameters"]["lidar_dock"];
+      staging_offset = settings["staging_x_offset"].as<double>();
+      staging_yaw_offset = settings["staging_yaw_offset"].as<double>();
+    }
+
+    const auto entries = config["dock_candidates"];
+    if (!entries.IsSequence() || entries.size() == 0)
+    {
+      throw std::invalid_argument("dock_candidates must be a nonempty list");
+    }
+    std::unordered_set<std::string> seen;
+    for (const auto& entry : entries)
+    {
+      Candidate dock;
+      dock.id = entry["dock_id"].as<std::string>();
+      if (dock.id.empty() || !seen.insert(dock.id).second ||
+          std::find(ids.begin(), ids.end(), dock.id) == ids.end())
+      {
+        throw std::invalid_argument("Empty, duplicate or unknown dock_id: " + dock.id);
+      }
+      if (const auto retries = entry["max_dock_retries"])
+      {
+        dock.max_retries = retries.as<std::int64_t>();
+      }
+      if (const auto pose = entry["dock_retry_pose"])
+      {
+        dock.retry_pose = pose.as<std::vector<double>>();
+      }
+      if (dock.max_retries < 0 || (!dock.retry_pose.empty() &&
+          (dock.retry_pose.size() != 3 || !finite(dock.retry_pose))))
+      {
+        throw std::invalid_argument("Invalid max_dock_retries or dock_retry_pose for " + dock.id);
+      }
+
+      const auto prior = catalogue["docks"][dock.id];
+      const auto x = prior["expected_dock_x"].as<double>();
+      const auto y = prior["expected_dock_y"].as<double>();
+      const auto yaw = prior["expected_dock_yaw_deg"].as<double>() * std::acos(-1.0) / 180.0;
+      if (!finite({x, y, yaw, staging_offset, staging_yaw_offset}) || frame.empty())
+      {
+        throw std::invalid_argument("Invalid catalogue pose or staging offsets for " + dock.id);
+      }
+      dock.staging_pose = pose_at(frame, x + staging_offset * std::cos(yaw),
+        y + staging_offset * std::sin(yaw), yaw + staging_yaw_offset);
+      candidates_.push_back(std::move(dock));
+    }
+  }
+
+  static bool finite(const std::vector<double>& values)
+  {
+    return std::all_of(values.begin(), values.end(), [](double value) {
+      return std::isfinite(value);
+    });
+  }
+
+  static geometry_msgs::msg::PoseStamped pose_at(
+    const std::string& frame, double x, double y, double yaw)
+  {
+    geometry_msgs::msg::PoseStamped pose;
+    pose.header.frame_id = frame;
+    pose.pose.position.x = x;
+    pose.pose.position.y = y;
+    pose.pose.orientation.z = std::sin(yaw / 2);
+    pose.pose.orientation.w = std::cos(yaw / 2);
+    return pose;
+  }
+
+  const Candidate& candidate() const
+  {
+    return candidates_[order_[candidate_index_].second];
+  }
+
+  BT::NodeStatus select_candidate()
+  {
+    dock_retries_ = 0;
+    rejected_goals_ = 0;
+    rejection_delay_ = std::chrono::seconds(2);
+    phase_ = Phase::WaitForDock;
+    deadline_ = Clock::now() + std::chrono::seconds(20);
+    BTLogger::log("ChargeBattery: selected " + candidate().id + ", waiting for /dock_robot");
+    return BT::NodeStatus::RUNNING;
+  }
+
+  BT::NodeStatus next_candidate(const std::string& reason)
+  {
+    BTLogger::log("ChargeBattery: " + candidate().id + ": " + reason);
+    if (++candidate_index_ == order_.size())
+    {
+      return hold("all eligible dock candidates exhausted");
+    }
+    return select_candidate();
+  }
+
+  BT::NodeStatus plan_candidates()
+  {
+    const auto now = Clock::now();
+    if (plan_)
+    {
+      Request<Plan>::Handle::WrappedResult result{};
+      bool rejected;
+      bool finished;
+      {
+        std::lock_guard<std::mutex> lock(plan_->mutex);
+        result = plan_->result;
+        rejected = plan_->rejected;
+        finished = plan_->finished;
+      }
+      if (!rejected && !finished && now < deadline_)
+      {
+        return BT::NodeStatus::RUNNING;
+      }
+      cancel(plan_client_, plan_);
+
+      const auto& dock = candidates_[planning_index_];
+      if (finished && result.code == rclcpp_action::ResultCode::SUCCEEDED &&
+          result.result && result.result->error_code == Plan::Result::NONE &&
+          !result.result->path.poses.empty())
+      {
+        const auto& poses = result.result->path.poses;
+        double distance = 0.0;
+        for (std::size_t i = 1; i < poses.size(); ++i)
+        {
+          const auto& a = poses[i - 1].pose.position;
+          const auto& b = poses[i].pose.position;
+          distance += std::hypot(b.x - a.x, b.y - a.y);
+        }
+        if (std::isfinite(distance))
+        {
+          order_.emplace_back(distance, planning_index_);
+          BTLogger::log("ChargeBattery: planned staging path to " + dock.id + ": " +
+                        std::to_string(distance) + " m");
+        }
+      }
+      else
+      {
+        const auto reason = rejected ? "planner goal rejected" :
+          finished ? error_message(result) : "planner timed out";
+        BTLogger::log("ChargeBattery: skipping " + dock.id + " this pass: " + reason);
+      }
+      ++planning_index_;
+      deadline_ = now;
+    }
+    if (now < deadline_)
+    {
+      return BT::NodeStatus::RUNNING;
+    }
+    if (planning_index_ == candidates_.size())
+    {
+      if (order_.empty())
+      {
+        planning_index_ = 0;
+        deadline_ = now + std::chrono::seconds(30);
+        BTLogger::log("ChargeBattery: no reachable staging pose, replanning in 30 s");
+        return BT::NodeStatus::RUNNING;
+      }
+      std::sort(order_.begin(), order_.end());
+      return select_candidate();
+    }
+    if (!plan_client_->action_server_is_ready())
+    {
+      deadline_ = now + std::chrono::seconds(5);
+      BTLogger::log("ChargeBattery: waiting for /compute_path_to_pose");
+      return BT::NodeStatus::RUNNING;
+    }
+    Plan::Goal goal;
+    goal.goal = candidates_[planning_index_].staging_pose;
+    goal.use_start = false;
+    send(plan_client_, goal, plan_);
+    deadline_ = now + std::chrono::seconds(10);
+    return BT::NodeStatus::RUNNING;
   }
 
   template<class Action>
@@ -262,6 +492,7 @@ private:
 
   BT::NodeStatus hold(const std::string& reason)
   {
+    cancel(plan_client_, plan_);
     cancel(dock_client_, dock_);
     cancel(navigate_client_, pre_stage_);
     cancel(undock_client_, undock_);
@@ -279,18 +510,33 @@ private:
       code == Dock::Result::FAILED_TO_DETECT_DOCK || code == Dock::Result::FAILED_TO_CONTROL ||
       code == Dock::Result::FAILED_TO_CHARGE || code == Dock::Result::TIMEOUT;
     if (result.code != rclcpp_action::ResultCode::ABORTED || !recoverable ||
-        dock_retries_ >= max_dock_retries_)
+        result.result->error_msg.rfind("Nav2 state unconfirmed:", 0) == 0 ||
+        result.result->error_msg == "Robot did not stop before LiDAR re-staging")
     {
       return hold(reason);
     }
 
     dock_.reset();
-    stop_recharge();
+    if (recharge_active_)
+    {
+      failure_after_recharge_stop_ = reason;
+      begin_recharge_stop();
+      return BT::NodeStatus::RUNNING;
+    }
+    return retry_or_advance(reason);
+  }
+
+  BT::NodeStatus retry_or_advance(const std::string& reason)
+  {
+    if (dock_retries_ >= candidate().max_retries)
+    {
+      return next_candidate(reason);
+    }
     ++dock_retries_;
     phase_ = Phase::Retry;
     deadline_ = Clock::now() + std::chrono::seconds(2);
     BTLogger::log("ChargeBattery: " + reason + "; scheduling retry " +
-                  std::to_string(dock_retries_) + "/" + std::to_string(max_dock_retries_));
+                  std::to_string(dock_retries_) + "/" + std::to_string(candidate().max_retries));
     return BT::NodeStatus::RUNNING;
   }
 
@@ -300,7 +546,8 @@ private:
     {
       return BT::NodeStatus::RUNNING;
     }
-    if (!navigate_client_)
+    const auto& retry_pose = candidate().retry_pose;
+    if (retry_pose.empty())
     {
       phase_ = Phase::WaitForDock;
       deadline_ = Clock::now() + std::chrono::seconds(20);
@@ -312,11 +559,7 @@ private:
     }
 
     Navigate::Goal goal;
-    goal.pose.header.frame_id = "map";
-    goal.pose.pose.position.x = retry_pose_[0];
-    goal.pose.pose.position.y = retry_pose_[1];
-    goal.pose.pose.orientation.z = std::sin(retry_pose_[2] / 2);
-    goal.pose.pose.orientation.w = std::cos(retry_pose_[2] / 2);
+    goal.pose = pose_at("map", retry_pose[0], retry_pose[1], retry_pose[2]);
     send(navigate_client_, goal, pre_stage_);
     phase_ = Phase::PreStage;
     deadline_ = Clock::now() + std::chrono::minutes(5);
@@ -337,7 +580,13 @@ private:
     }
     if (rejected || (finished && result.code != rclcpp_action::ResultCode::SUCCEEDED))
     {
-      return hold(rejected ? "pre-staging goal rejected" : "pre-staging failed: " + error_message(result));
+      if (!rejected && result.code != rclcpp_action::ResultCode::ABORTED)
+      {
+        return hold("pre-staging ended unexpectedly: " + error_message(result));
+      }
+      pre_stage_.reset();
+      return next_candidate(rejected ? "pre-staging goal rejected" :
+        "pre-staging failed: " + error_message(result));
     }
     if (finished)
     {
@@ -363,12 +612,12 @@ private:
     {
       Dock::Goal goal;
       goal.use_dock_id = true;
-      goal.dock_id = dock_id_;
+      goal.dock_id = candidate().id;
       goal.navigate_to_staging_pose = true;
       send(dock_client_, goal, dock_);
       phase_ = Phase::Dock;
       deadline_ = Clock::now() + std::chrono::minutes(30);
-      BTLogger::log("ChargeBattery: docking at " + dock_id_);
+      BTLogger::log("ChargeBattery: docking at " + candidate().id);
     }
     else if (Clock::now() >= deadline_)
     {
@@ -411,6 +660,10 @@ private:
     if (rejected)
     {
       dock_.reset();
+      if (++rejected_goals_ > 3)
+      {
+        return next_candidate("docking goal rejected after three retries");
+      }
       phase_ = Phase::RetryRejected;
       deadline_ = Clock::now() + rejection_delay_;
       BTLogger::log("ChargeBattery: docking goal rejected, retrying in " +
@@ -420,6 +673,7 @@ private:
     }
     if (finished)
     {
+      rejected_goals_ = 0;
       rejection_delay_ = std::chrono::seconds(2);
     }
     if (finished && !succeeded(result))
@@ -471,12 +725,8 @@ private:
       {
         if (recharge_stop_)
         {
-          recharge_stop_requested_ = now;
-          next_stop_request_ = now + std::chrono::seconds(1);
-          deadline_ = now + std::chrono::seconds(10);
-          phase_ = Phase::StopRecharge;
-          stop_recharge(true);
-          BTLogger::log("ChargeBattery: charge target reached, waiting for Gazebo to stop recharge");
+          BTLogger::log("ChargeBattery: charge target reached");
+          begin_recharge_stop();
         }
         else
         {
@@ -505,6 +755,16 @@ private:
     BTLogger::log("ChargeBattery: preparing to undock");
   }
 
+  void begin_recharge_stop()
+  {
+    recharge_stop_requested_ = Clock::now();
+    next_stop_request_ = recharge_stop_requested_ + std::chrono::seconds(1);
+    deadline_ = recharge_stop_requested_ + std::chrono::seconds(10);
+    phase_ = Phase::StopRecharge;
+    stop_recharge(true);
+    BTLogger::log("ChargeBattery: waiting for Gazebo to stop recharge");
+  }
+
   BT::NodeStatus confirm_recharge_stopped()
   {
     bool confirmed;
@@ -519,6 +779,11 @@ private:
     if (confirmed)
     {
       BTLogger::log("ChargeBattery: Gazebo recharge stopped");
+      const auto failure = std::exchange(failure_after_recharge_stop_, {});
+      if (!failure.empty())
+      {
+        return retry_or_advance(failure);
+      }
       prepare_to_undock();
     }
     else if (Clock::now() >= deadline_)
@@ -600,11 +865,17 @@ private:
     }
   }
 
-  std::string dock_id_;
-  std::int64_t max_dock_retries_{0};
+  Strategy strategy_{Strategy::Priority};
+  bool simulate_recharge_{false};
+  std::vector<Candidate> candidates_;
+  std::vector<std::pair<double, std::size_t>> order_;
+  std::size_t candidate_index_{0};
+  std::size_t planning_index_{0};
+  std::mt19937 random_{std::random_device{}()};
+  unsigned rejected_goals_{0};
   std::int64_t dock_retries_{0};
   std::chrono::seconds rejection_delay_{2};
-  std::vector<double> retry_pose_;
+  std::string failure_after_recharge_stop_;
   float full_threshold_;
   Phase phase_{Phase::Hold};
   Clock::time_point deadline_{};
@@ -617,9 +888,11 @@ private:
   Battery battery_;
   Clock::time_point battery_time_{};
 
+  std::shared_ptr<Request<Plan>> plan_;
   std::shared_ptr<Request<Dock>> dock_;
   std::shared_ptr<Request<Navigate>> pre_stage_;
   std::shared_ptr<Request<Undock>> undock_;
+  rclcpp_action::Client<Plan>::SharedPtr plan_client_;
   rclcpp_action::Client<Dock>::SharedPtr dock_client_;
   rclcpp_action::Client<Navigate>::SharedPtr navigate_client_;
   rclcpp_action::Client<Undock>::SharedPtr undock_client_;

@@ -139,7 +139,7 @@ lets `RetryUntilSuccessful` retry the same stop once. After two failed attempts 
 | `ApproachObject` | StatefulActionNode | Same pattern, reads a PoseStamped port, stops 0.5 m short |
 | `RecoveryRotate` | StatefulActionNode | Publishes `cmd_vel` for 6.28 s (a full turn at 1 rad/s) |
 | `WaitAndRetry` | StatefulActionNode | Waits 2 s, returns FAILURE to trigger the retry |
-| `ChargeBattery` | StatefulActionNode | Calls `/dock_robot` with `dock_id`, waits for full charge, then calls `/undock_robot`. |
+| `ChargeBattery` | StatefulActionNode | Selects a dock from `patrol_docks_file`, calls `/dock_robot`, waits for full charge, then calls `/undock_robot`. |
 | `RunPatrolTask` | StatefulActionNode | Runs a stop's configured executable, forwards its JSON logs, and monitors its exit status. |
 
 All of them publish to `/bt_log`, so you can watch the tree think in real time. Useful for
@@ -353,7 +353,7 @@ ROS2 Lyrical · Gazebo Jetty · Nav2 · BT.CPP v4 · slam_toolbox · C++17
 
 ## Known limitations
 
-- **Automatic charging needs a docking stack.** Set the commander’s `dock_id` parameter to a configured dock. The standalone demo holds patrol on low battery if no dock is configured. The Seggy simulation profile also enables Gazebo recharge.
+- **Automatic charging needs a docking stack.** Set the commander’s `patrol_docks_file` parameter to a YAML file with a `docks` mapping. Set `docking_catalogue` to the detector catalogue used by the running docking stack and list eligible `dock_id` entries under `dock_candidates`. Each candidate can set `max_dock_retries` and a map-frame `dock_retry_pose` as [x, y, yaw in radians]. Use `dock_selection_strategy` to select `priority`, `random`, or `closest`. The `closest` strategy uses `docking_params_file` to resolve the Nav2 staging offsets. Set `simulate_dock_recharge` in the dock YAML for Gazebo. The standalone demo holds patrol on low battery if no dock file is configured.
 - **`DetectObject` is fake.** It reacts to a string on `/detections` and writes a fixed
   inspection pose. There's no perception pipeline behind it — the RGBD camera is on the
   robot and publishing, but nothing consumes it. Swapping in a real detector is the obvious
