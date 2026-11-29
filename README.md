@@ -154,6 +154,10 @@ docking, it waits for a fresh battery reading at or above
 `full_battery_threshold`, or for `BatteryState` to report `FULL`. Patrol resumes
 after `/undock_robot` succeeds. Both thresholds are fractions from 0 to 1.
 
+> **Note:**
+> - Seggy robot uses [dock_detector](https://github.com/slgrobotics/dock_detector) package and code here relies on its configuration files
+> - see docking configuration files [here](https://github.com/slgrobotics/articubot_one/tree/lyrical/robots/seggy/config)
+
 Set `patrol_docks_file` under the commander's `ros__parameters`. For example,
 Seggy's simulation profile points to
 `src/articubot_one/robots/seggy/config/patrol_sim.docks.yaml` when the commander
