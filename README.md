@@ -16,6 +16,7 @@ Back to [Main Project Home](https://github.com/slgrobotics/articubot_one/wiki)
 - [How it's put together](#how-its-put-together)
 - [The behavior tree](#the-behavior-tree)
 - [The custom nodes](#the-custom-nodes)
+- [Automatic docking and charging](#automatic-docking-and-charging)
 - [Run custom scripts at patrol stops](#run-custom-scripts-at-patrol-stops)
 - [Three patterns worth stealing](#three-patterns-worth-stealing)
 - [Quickstart](#quickstart)
@@ -122,7 +123,7 @@ So the robot genuinely stops mid-drive and goes to look. Without the `Reactive` 
 would only notice objects between goals.
 
 **Battery.** The outer `ReactiveSequence` re-checks `CheckBattery` on every tick too. Below
-20% the patrol stops and `ChargeBattery` fires.
+the configured low threshold, patrol pauses and `ChargeBattery` starts a charging cycle.
 
 **Recovery.** If `NavigateToRoom` fails — blocked path, or the robot has lost track of where
 it is — `RecoveryRotate` spins a full circle so the lidar sees the room from all angles and
@@ -144,6 +145,58 @@ lets `RetryUntilSuccessful` retry the same stop once. After two failed attempts 
 
 All of them publish to `/bt_log`, so you can watch the tree think in real time. Useful for
 demos, and it's also how I caught the bug described below.
+
+## Automatic docking and charging
+
+When the battery falls below `low_battery_threshold`, the battery branch pauses
+patrol and `ChargeBattery` sends a Nav2 `/dock_robot` goal by dock ID. After
+docking, it waits for a fresh battery reading at or above
+`full_battery_threshold`, or for `BatteryState` to report `FULL`. Patrol resumes
+after `/undock_robot` succeeds. Both thresholds are fractions from 0 to 1.
+
+Set `patrol_docks_file` under the commander's `ros__parameters`. For example,
+Seggy's simulation profile points to
+`src/articubot_one/robots/seggy/config/patrol_sim.docks.yaml` when the commander
+runs from `~/robot_ws`. The dock file for that setup looks like this:
+
+```yaml
+docks:
+  docking_catalogue: src/articubot_one/robots/seggy/config/docking_four_rooms_sim.yaml
+  docking_params_file: src/articubot_one/robots/seggy/config/docking_nav2_sim.yaml
+  simulate_dock_recharge: true
+  dock_selection_strategy: random
+  dock_candidates:
+    - dock_id: sim_v_bay
+      max_dock_retries: 2
+      dock_retry_pose: [5.222, -3.797, 0.0]
+    - dock_id: sim_trapezoid_bay
+      max_dock_retries: 2
+```
+
+Use the same catalogue and docking settings as the running docking stack.
+Relative paths resolve from the commander's working directory.
+`simulate_dock_recharge` enables the Gazebo recharge handshake and requires
+`use_sim_time: true`. Leave it off for a physical dock.
+
+| Strategy | Selection order |
+| --- | --- |
+| `priority` | Order listed in `dock_candidates`. |
+| `random` | Shuffle the candidates once per charging cycle. |
+| `closest` | Rank by Nav2's planned path length to each staging pose. This uses the staging offsets in `docking_params_file` and skips candidates without valid paths for that pass. |
+
+For a recoverable failure after Nav2 accepts a goal, each candidate gets up to
+`max_dock_retries` additional attempts. If set, `dock_retry_pose` gives Nav2 a
+pre-staging pose for those retries as `[x, y, yaw]` in the map frame, in meters
+and radians. Rejected goals have separate backoff retries. When a candidate
+exhausts its retries, the commander tries the next eligible dock. It holds
+patrol if every eligible candidate fails or if motion or recharge state is
+uncertain.
+
+Watch selection, retries, charging, and undocking on the behavior-tree log:
+
+```bash
+ros2 topic echo /bt_log --field data | grep --line-buffered -E 'CheckBattery|ChargeBattery'
+```
 
 ## Run custom scripts at patrol stops
 
@@ -353,7 +406,7 @@ ROS2 Lyrical · Gazebo Jetty · Nav2 · BT.CPP v4 · slam_toolbox · C++17
 
 ## Known limitations
 
-- **Automatic charging needs a docking stack.** Set the commander’s `patrol_docks_file` parameter to a YAML file with a `docks` mapping. Set `docking_catalogue` to the detector catalogue used by the running docking stack and list eligible `dock_id` entries under `dock_candidates`. Each candidate can set `max_dock_retries` and a map-frame `dock_retry_pose` as [x, y, yaw in radians]. Use `dock_selection_strategy` to select `priority`, `random`, or `closest`. The `closest` strategy uses `docking_params_file` to resolve the Nav2 staging offsets. Set `simulate_dock_recharge` in the dock YAML for Gazebo. The standalone demo holds patrol on low battery if no dock file is configured.
+- **Automatic charging needs a running docking stack.** The standalone demo holds patrol on low battery if no dock file is configured. See [Automatic docking and charging](#automatic-docking-and-charging).
 - **`DetectObject` is fake.** It reacts to a string on `/detections` and writes a fixed
   inspection pose. There's no perception pipeline behind it — the RGBD camera is on the
   robot and publishing, but nothing consumes it. Swapping in a real detector is the obvious
