@@ -15,6 +15,10 @@ find_package(ament_index_cpp REQUIRED)
 find_package(nlohmann_json REQUIRED)
 find_package(yaml_cpp_vendor REQUIRED)
 find_package(yaml-cpp REQUIRED)
+find_package(rosidl_default_generators REQUIRED)
+rosidl_generate_interfaces(${PROJECT_NAME} "action/RestartPatrol.action")
+rosidl_get_typesupport_target(patrol_typesupport ${PROJECT_NAME} rosidl_typesupport_cpp)
+ament_export_dependencies(rosidl_default_runtime)
 
 # --- Library ---
 add_library(patrol_bt_nodes SHARED
@@ -33,6 +37,7 @@ target_link_libraries(patrol_bt_nodes PRIVATE
   ament_index_cpp::ament_index_cpp
   nlohmann_json::nlohmann_json
   yaml-cpp::yaml-cpp
+  "${patrol_typesupport}"
 )
 target_include_directories(patrol_bt_nodes PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>
@@ -54,6 +59,7 @@ target_link_libraries(patrol_commander PRIVATE
   ament_index_cpp::ament_index_cpp
   nlohmann_json::nlohmann_json
   yaml-cpp::yaml-cpp
+  "${patrol_typesupport}"
 )
 target_include_directories(patrol_commander PUBLIC
   $<BUILD_INTERFACE:${CMAKE_CURRENT_SOURCE_DIR}/include>

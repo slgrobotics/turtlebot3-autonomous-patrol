@@ -30,6 +30,7 @@
 #include "turtlebot3_autonomous_patrol/wait_and_retry.hpp"
 #include "turtlebot3_autonomous_patrol/charge_battery.hpp"
 #include "turtlebot3_autonomous_patrol/run_patrol_task.hpp"
+#include "turtlebot3_autonomous_patrol/patrol_route.hpp"
 
 int main(int argc, char** argv)
 {
@@ -52,6 +53,7 @@ int main(int argc, char** argv)
   factory.registerNodeType<WaitAndRetry>("WaitAndRetry");
   factory.registerNodeType<ChargeBattery>("ChargeBattery");
   factory.registerNodeType<RunPatrolTask>("RunPatrolTask");
+  factory.registerNodeType<PatrolRoute>("PatrolRoute");
 
   // put the ROS2 node on the blackboard — every BT node reads it with:
   // config.blackboard->get<rclcpp::Node::SharedPtr>("node")
@@ -83,13 +85,27 @@ int main(int argc, char** argv)
 
   // tick the tree at 10 Hz — patrol starts immediately
   // try/catch prevents one bad node from crashing the whole commander
+  std::vector<PatrolRoute*> routes;
+  tree.applyVisitor([&routes](BT::TreeNode* bt_node) {
+    if (auto* route = dynamic_cast<PatrolRoute*>(bt_node))
+    {
+      routes.push_back(route);
+    }
+  });
+  const auto navigation = PatrolNavigation::get(blackboard);
   rclcpp::Rate rate(10);
   while (rclcpp::ok())
   {
     try
     {
+      navigation->stop_state();
       bool stop_unconfirmed = false;
-      if (!blackboard->get("patrol_task_stop_unconfirmed", stop_unconfirmed) || !stop_unconfirmed)
+      (void)blackboard->get("patrol_task_stop_unconfirmed", stop_unconfirmed);
+      for (auto* route : routes)
+      {
+        route->poll_request(stop_unconfirmed);
+      }
+      if (!stop_unconfirmed)
       {
         tree.tickOnce();
       }

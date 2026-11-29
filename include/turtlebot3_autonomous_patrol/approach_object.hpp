@@ -12,6 +12,7 @@
 #include <nav2_msgs/action/navigate_to_pose.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include "turtlebot3_autonomous_patrol/bt_logger.hpp"
+#include "turtlebot3_autonomous_patrol/patrol_navigation.hpp"
 
 class ApproachObject : public BT::StatefulActionNode
 {
@@ -24,6 +25,7 @@ public:
   {
     node_ = config.blackboard->get<rclcpp::Node::SharedPtr>("node");
     BTLogger::init(node_);
+    navigation_ = PatrolNavigation::get(config.blackboard);
 
     action_client_ = rclcpp_action::create_client<NavigateToPose>(
       node_, "/navigate_to_pose");
@@ -72,6 +74,7 @@ public:
         goal_future_.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready)
     {
       goal_handle_ = goal_future_.get();
+      goal_future_ = {};
 
       if (!goal_handle_)
       {
@@ -82,7 +85,6 @@ public:
       }
 
       result_future_ = action_client_->async_get_result(goal_handle_);
-      goal_future_ = {};
     }
 
     // phase 2: navigation result
@@ -90,6 +92,8 @@ public:
         result_future_.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready)
     {
       auto result = result_future_.get();
+      result_future_ = {};
+      goal_handle_.reset();
 
       if (result.code == rclcpp_action::ResultCode::SUCCEEDED)
       {
@@ -105,14 +109,15 @@ public:
 
   void onHalted() override
   {
-    if (goal_handle_)
+    navigation_->cancel(action_client_, goal_future_, goal_handle_, result_future_);
+    if (rclcpp::ok())
     {
-      action_client_->async_cancel_goal(goal_handle_);
-      BTLogger::log("ApproachObject: halted — goal canceled");
+      BTLogger::log("ApproachObject: halted — canceling goal");
     }
   }
 
 private:
+  std::shared_ptr<PatrolNavigation> navigation_;
   rclcpp::Node::SharedPtr node_;
   rclcpp_action::Client<NavigateToPose>::SharedPtr action_client_;
   std::shared_future<GoalHandle::SharedPtr> goal_future_;

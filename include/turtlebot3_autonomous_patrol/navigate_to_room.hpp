@@ -25,6 +25,7 @@
 #include <tf2/utils.hpp>
 #include <tf2_ros/transform_listener.hpp>
 #include "turtlebot3_autonomous_patrol/bt_logger.hpp"
+#include "turtlebot3_autonomous_patrol/patrol_navigation.hpp"
 
 class NavigateToRoom : public BT::StatefulActionNode
 {
@@ -56,6 +57,7 @@ public:
   {
     node_ = config.blackboard->get<rclcpp::Node::SharedPtr>("node");
     BTLogger::init(node_);
+    navigation_ = PatrolNavigation::get(config.blackboard);
 
     if (!config.blackboard->get("patrol_arrival_transforms", transforms_))
     {
@@ -128,6 +130,7 @@ public:
         goal_future_.wait_for(std::chrono::milliseconds(0)) == std::future_status::ready)
     {
       goal_handle_ = goal_future_.get();
+      goal_future_ = {};
 
       if (!goal_handle_)
       {
@@ -135,9 +138,9 @@ public:
         return BT::NodeStatus::FAILURE;
       }
 
+      ++navigation_->accepted_patrol_goals;
       // goal accepted — start polling for result
       result_future_ = action_client_->async_get_result(goal_handle_);
-      goal_future_ = {};  // invalidate so we don't re-enter this block
     }
 
     // phase 2: wait for navigation result
@@ -179,21 +182,11 @@ public:
   // tree preempted us (e.g. object detected mid-drive) — cancel the Nav2 goal
   void onHalted() override
   {
-    if (goal_handle_ && rclcpp::ok())
+    navigation_->cancel(action_client_, goal_future_, goal_handle_, result_future_);
+    if (rclcpp::ok())
     {
-      try
-      {
-        action_client_->async_cancel_goal(goal_handle_);
-        BTLogger::log("NavigateToRoom: halted — goal canceled");
-      }
-      catch (const rclcpp_action::exceptions::UnknownGoalHandleError&)
-      {
-        // Nav2 may have finished after the last tick and before this halt.
-      }
+      BTLogger::log("NavigateToRoom: halted — canceling goal");
     }
-    goal_handle_.reset();
-    goal_future_ = {};
-    result_future_ = {};
   }
 
 private:
@@ -274,6 +267,7 @@ private:
   std::string label_;
   std::chrono::steady_clock::time_point running_since_;
   std::chrono::minutes last_logged_minute_{0};
+  std::shared_ptr<PatrolNavigation> navigation_;
   rclcpp::Node::SharedPtr node_;
   rclcpp_action::Client<NavigateToPose>::SharedPtr action_client_;
   std::shared_future<GoalHandle::SharedPtr> goal_future_;

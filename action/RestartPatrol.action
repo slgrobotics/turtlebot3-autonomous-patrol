@@ -1,0 +1,5 @@
+string stop_id
+---
+string message
+---
+string stage

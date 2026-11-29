@@ -16,6 +16,7 @@ Back to [Main Project Home](https://github.com/slgrobotics/articubot_one/wiki)
 - [How it's put together](#how-its-put-together)
 - [The behavior tree](#the-behavior-tree)
 - [The custom nodes](#the-custom-nodes)
+  - [Restart patrol at a named stop](#restart-patrol-at-a-named-stop)
 - [Automatic docking and charging](#automatic-docking-and-charging)
 - [Run custom scripts at patrol stops](#run-custom-scripts-at-patrol-stops)
 - [Three patterns worth stealing](#three-patterns-worth-stealing)
@@ -55,7 +56,7 @@ variation on navigating.
 
 So there are two layers:
 
-**Mission layer** (`patrol_commander`). Owns a `BT::BehaviorTreeFactory`, registers eight custom
+**Mission layer** (`patrol_commander`). Owns a `BT::BehaviorTreeFactory`, registers nine custom
 behavior tree nodes, loads the XML file set by `bt_xml_path`, and ticks the tree at 10 Hz in its own process.
 A `MultiThreadedExecutor` runs on a background thread to process action and subscription
 callbacks while the main thread ticks the tree.
@@ -144,6 +145,25 @@ lets `RetryUntilSuccessful` retry the same stop once. After two failed attempts 
 
 All of them publish to `/bt_log`, so you can watch the tree think in real time. Useful for
 demos, and it's also how I caught the bug described below.
+
+### Restart patrol at a named stop
+
+Trees using `PatrolRoute` expose the `/patrol/restart_at_stop` action.
+The `stops` attribute lists one stop ID per child in route order. For the
+Seggy Four Rooms profile:
+
+```bash
+ros2 action send_goal /patrol/restart_at_stop \
+  turtlebot3_autonomous_patrol/action/RestartPatrol \
+  "{stop_id: northeast_room}" --feedback
+```
+
+The request waits while the battery branch has control. Once the route can
+run, the commander halts the current stop, waits for any canceled navigation
+goal to reach a terminal state, and starts the requested stop. It reports
+success when Nav2 accepts the new goal. Each request uses a configured ID,
+and new requests are rejected while one is pending. The client can cancel a
+queued request before the handoff starts.
 
 ## Automatic docking and charging
 
@@ -273,7 +293,7 @@ methods:
 This is the same shape in both `NavigateToRoom` and `ApproachObject`.
 
 **One registration point.** `BT_REGISTER_NODES` expands to a function with a fixed symbol
-name. Two copies in one shared library means a duplicate symbol and a linker error. The plugin registers all eight nodes in `register_nodes.cpp`. The standalone
+name. Two copies in one shared library means a duplicate symbol and a linker error. The plugin registers all nine nodes in `register_nodes.cpp`. The standalone
 commander registers them directly.
 
 ## Quickstart

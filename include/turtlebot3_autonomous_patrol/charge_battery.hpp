@@ -27,6 +27,7 @@
 #include <std_msgs/msg/bool.hpp>
 #include <yaml-cpp/yaml.h>
 #include "turtlebot3_autonomous_patrol/bt_logger.hpp"
+#include "turtlebot3_autonomous_patrol/patrol_navigation.hpp"
 
 class ChargeBattery : public BT::StatefulActionNode
 {
@@ -66,6 +67,7 @@ public:
   {
     const auto node = config.blackboard->get<rclcpp::Node::SharedPtr>("node");
     BTLogger::init(node);
+    patrol_navigation_ = PatrolNavigation::get(config.blackboard);
 
     const auto docks_file = parameter(node, "patrol_docks_file", std::string{});
     if (!docks_file.empty())
@@ -604,6 +606,15 @@ private:
 
   BT::NodeStatus start_docking()
   {
+    const auto stopped = patrol_navigation_->stop_state();
+    if (stopped == PatrolNavigation::StopState::Unconfirmed)
+    {
+      return hold("previous patrol navigation stop was not confirmed");
+    }
+    if (stopped == PatrolNavigation::StopState::Waiting)
+    {
+      return BT::NodeStatus::RUNNING;
+    }
     const bool recharge_ready = !recharge_start_ ||
       (recharge_start_->get_subscription_count() && recharge_stop_->get_subscription_count());
     const bool dock_ready = dock_client_->action_server_is_ready();
@@ -865,6 +876,7 @@ private:
     }
   }
 
+  std::shared_ptr<PatrolNavigation> patrol_navigation_;
   Strategy strategy_{Strategy::Priority};
   bool simulate_recharge_{false};
   std::vector<Candidate> candidates_;
