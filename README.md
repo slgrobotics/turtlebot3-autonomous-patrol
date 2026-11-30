@@ -257,6 +257,8 @@ stops:
 > **Tip:** see custom scripts:
 > - rotation - [patrol_rotate_at_stop.py](https://github.com/slgrobotics/articubot_one/blob/lyrical/scripts/patrol_rotate_at_stop.py)
 > - wait - [patrol_wait_at_stop.py](https://github.com/slgrobotics/articubot_one/blob/lyrical/scripts/patrol_wait_at_stop.py)
+> - voice announcements - [patrol_say_at_stop.py](https://github.com/slgrobotics/articubot_one/blob/lyrical/scripts/patrol_say_at_stop.py)
+> - stow arm for travel - [patrol_prepare_for_nav2.py](https://github.com/slgrobotics/articubot_one/blob/lyrical/scripts/patrol_prepare_for_nav2.py) - also see [patrol_mock_arm.py](https://github.com/slgrobotics/turtlebot3-autonomous-patrol/blob/lyrical/scripts/patrol_mock_arm.py)
 > - configuration example - [patrol_four_rooms_sim.tasks.yaml](https://github.com/slgrobotics/articubot_one/blob/lyrical/robots/seggy/config/patrol_four_rooms_sim.tasks.yaml)
 
 The commander resolves `executable` as `package executable` in the sourced ROS workspace. For a task list it passes the absolute catalogue path, stop key, and one-based task index as three positional arguments. It runs the entries in YAML order and waits for each one to exit successfully before starting the next. A legacy single-task mapping still receives only the catalogue path and stop key. The example's rotation fields belong to the script. The commander uses the stop key, `name`, `executable`, and optional `enforce_monitoring_timeout`.
