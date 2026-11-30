@@ -39,6 +39,7 @@ class RunPatrolTask : public BT::StatefulActionNode
     std::string executable;
     std::string index_argument;
     bool enforce_monitoring_timeout;
+    bool controls_motion;
   };
   struct Catalogue
   {
@@ -168,7 +169,8 @@ public:
         }
         return BT::NodeStatus::SUCCESS;
       }
-      if (!WIFEXITED(status) || WEXITSTATUS(status) == motion_stop_unconfirmed_exit_code)
+      if ((WIFEXITED(status) && WEXITSTATUS(status) == motion_stop_unconfirmed_exit_code) ||
+          (!WIFEXITED(status) && controls_motion()))
       {
         return hold_for_motion_check();
       }
@@ -229,8 +231,14 @@ private:
       throw BT::RuntimeError("Patrol task executable is not available: ", path.string());
     }
     const auto monitoring_timeout = task["enforce_monitoring_timeout"];
+    const auto motion = task["controls_motion"];
+    const bool controls_motion = motion ? motion.as<bool>() : true;
+    if (stop == "prepare_for_nav2" && !controls_motion)
+    {
+      throw BT::RuntimeError("prepare_for_nav2 must retain motion stop confirmation");
+    }
     return {task_name, path.string(), index,
-            monitoring_timeout ? monitoring_timeout.as<bool>() : true};
+            monitoring_timeout ? monitoring_timeout.as<bool>() : true, controls_motion};
   }
 
   BT::NodeStatus start_next_task()
@@ -453,25 +461,39 @@ private:
     return BT::NodeStatus::RUNNING;
   }
 
+  bool controls_motion() const
+  {
+    return (*tasks_)[task_index_].controls_motion;
+  }
+
   bool stop_task()
   {
     if (child_ <= 0)
     {
       return true;
     }
-    // The rotation script handles SIGTERM and waits up to 3 seconds for wheel stop.
-    ::kill(-child_, SIGTERM);
+    // Give motion tasks time to cancel and confirm that the robot stopped.
+    const auto process_group = child_;
+    ::kill(-process_group, SIGTERM);
     int status = 0;
-    const bool stopped = wait_for_exit(std::chrono::seconds(4), status) &&
-      WIFEXITED(status) && (WEXITSTATUS(status) == 0 || WEXITSTATUS(status) == 130);
+    const bool motion = controls_motion();
+    bool exited = wait_for_exit(std::chrono::seconds(4), status);
+    if (!exited && child_ > 0)
+    {
+      ::kill(-process_group, SIGKILL);
+      exited = wait_for_exit(std::chrono::seconds(1), status);
+    }
+    const bool explicit_hold = exited && WIFEXITED(status) &&
+      WEXITSTATUS(status) == motion_stop_unconfirmed_exit_code;
+    const bool stopped = exited && !explicit_hold && (!motion ||
+      (WIFEXITED(status) && (WEXITSTATUS(status) == 0 || WEXITSTATUS(status) == 130)));
     if (!stopped)
     {
-      if (child_ > 0)
-      {
-        ::kill(-child_, SIGKILL);
-        wait_for_exit(std::chrono::seconds(1), status);
-      }
       hold_for_motion_check();
+    }
+    else if (!motion && WIFSIGNALED(status))
+    {
+      BTLogger::log("RunPatrolTask: interrupted " + task_name_ + " (no motion commanded)");
     }
     finish_output();
     return stopped;
