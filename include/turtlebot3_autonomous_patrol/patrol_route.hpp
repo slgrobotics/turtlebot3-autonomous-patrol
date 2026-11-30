@@ -5,6 +5,7 @@
 #include <sstream>
 
 #include <behaviortree_cpp/control_node.h>
+#include "turtlebot3_autonomous_patrol/msg/patrol_status.hpp"
 #include "turtlebot3_autonomous_patrol/action/restart_patrol.hpp"
 #include "turtlebot3_autonomous_patrol/bt_logger.hpp"
 #include "turtlebot3_autonomous_patrol/patrol_navigation.hpp"
@@ -79,6 +80,20 @@ public:
     }
   }
 
+  void describe(turtlebot3_autonomous_patrol::msg::PatrolStatus& status)
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (request_)
+    {
+      status.pending_restart_stop_id = request_->get_goal()->stop_id;
+    }
+    if (this->status() == BT::NodeStatus::RUNNING)
+    {
+      status.active_stop_id = active_stop_;
+      (void)config().blackboard->get("patrol_active_stop_label", status.active_stop_label);
+    }
+  }
+
   BT::NodeStatus tick() override
   {
     if (stops_.empty() || stops_.size() != childrenCount())
@@ -139,6 +154,12 @@ public:
       BTLogger::log("PatrolRoute: restarting at " + stops_[index_]);
     }
 
+    if (active_stop_ != stops_[index_])
+    {
+      active_stop_ = stops_[index_];
+      config().blackboard->set("patrol_active_stop_label", std::string{});
+    }
+    config().blackboard->set("patrol_active_stop_id", active_stop_);
     const auto status = children()[index_]->executeTick();
     if (committed_)
     {
@@ -174,6 +195,7 @@ public:
     BT::ControlNode::halt();
     index_ = 0;
     departure_started_ = false;
+    active_stop_.clear();
   }
 
 private:
@@ -225,6 +247,7 @@ private:
 
   std::shared_ptr<PatrolNavigation> navigation_;
   std::vector<std::string> stops_;
+  std::string active_stop_;
   std::size_t index_{0};
   std::size_t target_{0};
   std::size_t accepted_before_{0};

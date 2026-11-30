@@ -81,6 +81,9 @@ public:
   // first tick: read coordinates, build goal, send to Nav2
   BT::NodeStatus onStart() override
   {
+    const auto label = getInput<std::string>("label");
+    label_ = label && !label.value().empty() ? label.value() : "patrol stop";
+    config().blackboard->set("patrol_active_stop_label", label_);
     preparing_ = true;
     return onRunning();
   }
@@ -92,9 +95,6 @@ private:
     {
       throw BT::RuntimeError("missing required input [x] or [y]");
     }
-    const auto label = getInput<std::string>("label");
-    label_ = label && !label.value().empty() ? label.value() : "patrol stop";
-
     auto goal_msg = NavigateToPose::Goal();
     goal_msg.pose.header.frame_id = "map";
     goal_msg.pose.pose.position.x = goal_x_;
@@ -172,6 +172,11 @@ public:
 
       if (result.code == rclcpp_action::ResultCode::SUCCEEDED)
       {
+        std::string stop_id;
+        if (config().blackboard->get("patrol_active_stop_id", stop_id))
+        {
+          config().blackboard->set("patrol_last_arrived_stop_id", stop_id);
+        }
         log_arrival();
         return BT::NodeStatus::SUCCESS;
       }

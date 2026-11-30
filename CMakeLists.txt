@@ -16,9 +16,12 @@ find_package(nlohmann_json REQUIRED)
 find_package(yaml_cpp_vendor REQUIRED)
 find_package(yaml-cpp REQUIRED)
 find_package(rosidl_default_generators REQUIRED)
+find_package(builtin_interfaces REQUIRED)
 rosidl_generate_interfaces(${PROJECT_NAME}
   "action/RestartPatrol.action"
   "action/MockArmOperation.action"
+  "msg/PatrolStatus.msg"
+  DEPENDENCIES builtin_interfaces
 )
 rosidl_get_typesupport_target(patrol_typesupport ${PROJECT_NAME} rosidl_typesupport_cpp)
 ament_export_dependencies(rosidl_default_runtime)
@@ -79,7 +82,7 @@ install(TARGETS patrol_bt_nodes patrol_commander
   RUNTIME DESTINATION lib/${PROJECT_NAME}
 )
 
-install(PROGRAMS scripts/patrol_mock_arm.py
+install(PROGRAMS scripts/patrol_mock_arm.py scripts/patrol_mcp_server.py
   DESTINATION lib/${PROJECT_NAME}
 )
 

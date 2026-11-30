@@ -17,6 +17,7 @@ Back to [Main Project Home](https://github.com/slgrobotics/articubot_one/wiki)
 - [The behavior tree](#the-behavior-tree)
 - [The custom nodes](#the-custom-nodes)
   - [Restart patrol at a named stop](#restart-patrol-at-a-named-stop)
+- [Patrol status and MCP](#patrol-status-and-mcp)
 - [Automatic docking and charging](#automatic-docking-and-charging)
 - [Run custom scripts at patrol stops](#run-custom-scripts-at-patrol-stops)
 - [Three patterns worth stealing](#three-patterns-worth-stealing)
@@ -164,6 +165,93 @@ goal to reach a terminal state, and starts the requested stop. It reports
 success when Nav2 accepts the new goal. Each request uses a configured ID,
 and new requests are rejected while one is pending. The client can cancel a
 queued request before the handoff starts.
+
+## Patrol status and MCP
+
+Patrol Commander publishes `turtlebot3_autonomous_patrol/msg/PatrolStatus`
+on `/patrol/status`. It publishes on state changes and at least once per
+second while the commander loop is responsive. A reliable, transient-local subscription
+can receive the last snapshot when it connects.
+
+```bash
+ros2 topic echo /patrol/status --qos-durability transient_local
+```
+
+The snapshot includes the current phase, active and last-arrived stop,
+pending restart, battery reading and charging latch, running task progress,
+docking stage, and hold reason. Battery sample ages use elapsed wall time.
+Check the validity flags before using SoC, task percentage, or ETA. A battery
+reading becomes stale after ten seconds. The snapshot stamp uses ROS time.
+
+The optional MCP server runs on a machine that can see Seggy's ROS 2 topics.
+The MCP client launches it as a subprocess over stdio.
+[MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk)
+
+1. Install the SDK in a virtual environment with access to system Python packages.
+
+   ```bash
+   sudo apt install python3-venv
+   python3 -m venv --system-site-packages "$HOME/patrol-mcp-env"
+   "$HOME/patrol-mcp-env/bin/python" -m pip install 'mcp>=1.20,<2'
+   ```
+
+2. Build the patrol package and verify the executable.
+
+   ```bash
+   source /opt/ros/lyrical/setup.bash
+   cd "$HOME/robot_ws"
+   colcon build --packages-select turtlebot3_autonomous_patrol
+   source install/setup.bash
+   source "$HOME/patrol-mcp-env/bin/activate"
+   ros2 run turtlebot3_autonomous_patrol patrol_mcp_server.py --help
+   ```
+
+   With the rebuilt commander running, verify that this terminal can read its status.
+
+   ```bash
+   ros2 topic echo /patrol/status --once --qos-durability transient_local
+   ```
+
+3. Check the ROS domain in the terminal running Patrol Commander.
+
+   ```bash
+   echo "${ROS_DOMAIN_ID:-0}"
+   ```
+
+   For an MCP client that uses an `mcpServers` JSON configuration, add this
+   entry and replace `0` with the domain printed above. If your ROS setup
+   uses custom discovery or middleware environment variables, pass those
+   same values to the MCP subprocess.
+
+   ```json
+   {
+     "mcpServers": {
+       "seggy-patrol": {
+         "command": "/bin/bash",
+         "args": [
+           "-c",
+           "source \"$HOME/robot_ws/install/setup.bash\" && source \"$HOME/patrol-mcp-env/bin/activate\" && exec ros2 run turtlebot3_autonomous_patrol patrol_mcp_server.py"
+         ],
+         "env": {
+           "ROS_DOMAIN_ID": "0"
+         }
+       }
+     }
+   }
+   ```
+
+4. Reload the MCP client and ask it to show Seggy's patrol status and battery
+   SoC. This calls `get_patrol_status` without moving Seggy.
+
+- `get_patrol_status` returns the latest structured snapshot and its freshness,
+  including the last reported SoC, battery sample age, thresholds, and the
+  commander's latched charging decision.
+- `restart_patrol_at_stop` takes a stop ID and calls `/patrol/restart_at_stop`.
+  It forwards action stages as MCP progress notifications when requested by
+  the client. Success means Nav2 accepted the new goal. Watch status for arrival.
+  The tool waits up to 300 seconds by default. On timeout it requests
+  cancellation. A committed restart can continue if the commander rejects
+  cancellation. This tool can cause the robot to move.
 
 ## Automatic docking and charging
 

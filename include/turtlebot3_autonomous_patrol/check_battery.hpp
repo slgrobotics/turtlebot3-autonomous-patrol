@@ -2,6 +2,7 @@
 
 #pragma once
 
+#include <chrono>
 #include <cmath>
 #include <cstdint>
 #include <mutex>
@@ -10,6 +11,7 @@
 #include <behaviortree_cpp/condition_node.h>
 #include <rclcpp/rclcpp.hpp>
 #include <sensor_msgs/msg/battery_state.hpp>
+#include "turtlebot3_autonomous_patrol/msg/patrol_status.hpp"
 #include "turtlebot3_autonomous_patrol/bt_logger.hpp"
 
 class CheckBattery : public BT::ConditionNode
@@ -64,6 +66,7 @@ public:
         battery_level_ = level;
         battery_status_ = msg.power_supply_status;
         received_battery_ = true;
+        received_at_ = std::chrono::steady_clock::now();
         if (reports_full || level >= full_threshold_)
         {
           charging_required_ = false;
@@ -79,6 +82,28 @@ public:
   {
     std::lock_guard<std::mutex> lock(battery_mutex_);
     return received_battery_;
+  }
+
+  void describe(turtlebot3_autonomous_patrol::msg::PatrolStatus& status)
+  {
+    std::lock_guard<std::mutex> lock(battery_mutex_);
+    status.battery_received = received_battery_;
+    status.soc_valid = received_battery_ && std::isfinite(battery_level_) &&
+      battery_level_ >= 0.0 && battery_level_ <= 1.0;
+    if (status.soc_valid)
+    {
+      status.soc_percent = battery_level_ * 100.0;
+    }
+    if (received_battery_)
+    {
+      status.battery_sample_age_s = std::chrono::duration<double>(
+        std::chrono::steady_clock::now() - received_at_).count();
+      status.battery_fresh = status.battery_sample_age_s < 10.0;
+      status.power_supply_status = battery_status_;
+    }
+    status.low_threshold_percent = low_threshold_ * 100.0;
+    status.charge_target_percent = full_threshold_ * 100.0;
+    status.charge_required = charging_required_;
   }
 
   BT::NodeStatus tick() override
@@ -140,6 +165,7 @@ private:
   float battery_level_{-1.0f};
   std::uint8_t battery_status_{BatteryState::POWER_SUPPLY_STATUS_UNKNOWN};
   bool received_battery_{false};
+  std::chrono::steady_clock::time_point received_at_{};
   bool charging_required_{false};
   float low_threshold_;
   float full_threshold_;

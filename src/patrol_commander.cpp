@@ -33,6 +33,69 @@
 #include "turtlebot3_autonomous_patrol/run_patrol_task.hpp"
 #include "turtlebot3_autonomous_patrol/patrol_route.hpp"
 
+namespace
+{
+using Status = turtlebot3_autonomous_patrol::msg::PatrolStatus;
+
+Status patrol_status(BT::Tree& tree, const BT::Blackboard::Ptr& board,
+                     bool have_battery, const std::string& hold_reason)
+{
+  Status status;
+  status.phase = "idle";
+  tree.applyVisitor([&](BT::TreeNode* node) {
+    if (auto* battery = dynamic_cast<CheckBattery*>(node))
+    {
+      battery->describe(status);
+    }
+    else if (auto* route = dynamic_cast<PatrolRoute*>(node))
+    {
+      route->describe(status);
+    }
+    else if (node->status() == BT::NodeStatus::RUNNING)
+    {
+      if (auto* charge = dynamic_cast<ChargeBattery*>(node))
+      {
+        charge->describe(status);
+      }
+      else if (dynamic_cast<NavigateToRoom*>(node) || dynamic_cast<ApproachObject*>(node))
+      {
+        status.phase = "navigating";
+      }
+      else if (dynamic_cast<RecoveryRotate*>(node) || dynamic_cast<WaitAndRetry*>(node))
+      {
+        status.phase = "recovering";
+      }
+    }
+  });
+  RunPatrolTask* task = nullptr;
+  if (board->get("patrol_active_task", task))
+  {
+    task->describe(status);
+  }
+  bool preparing = false;
+  (void)board->get("patrol_preparation_running", preparing);
+  (void)board->get("patrol_last_arrived_stop_id", status.last_arrived_stop_id);
+  if (!hold_reason.empty())
+  {
+    status.phase = "held";
+    status.hold_reason = hold_reason;
+  }
+  else if (!have_battery)
+  {
+    status.phase = "waiting_for_battery";
+  }
+  else if (preparing)
+  {
+    status.phase = "preparing_for_motion";
+  }
+  else if (!status.task_name.empty())
+  {
+    status.phase = "running_stop_task";
+  }
+  return status;
+}
+}  // namespace
+
 int main(int argc, char** argv)
 {
   rclcpp::init(argc, argv);
@@ -102,12 +165,17 @@ int main(int argc, char** argv)
   const bool wait_for_battery = node->has_parameter("require_nav2_preparation") &&
     node->get_parameter("require_nav2_preparation").as_bool();
   const auto navigation = PatrolNavigation::get(blackboard);
+  const auto status_pub = node->create_publisher<Status>(
+    "/patrol/status", rclcpp::QoS(1).reliable().transient_local());
+  using Clock = std::chrono::steady_clock;
+  auto next_status = Clock::now();
+  Status last_status;
   rclcpp::Rate rate(10);
   while (rclcpp::ok())
   {
     try
     {
-      navigation->stop_state();
+      const auto nav_stop = navigation->stop_state();
       bool stop_unconfirmed = false;
       (void)blackboard->get("patrol_task_stop_unconfirmed", stop_unconfirmed);
       bool preparation_failed = false;
@@ -128,6 +196,21 @@ int main(int argc, char** argv)
       else if (!have_battery)
       {
         BTLogger::log("CheckBattery: waiting for a valid battery reading before arm preparation");
+      }
+      const auto nav_hold = nav_stop == PatrolNavigation::StopState::Unconfirmed ?
+        "previous navigation stop was not confirmed" : "";
+      auto status = patrol_status(tree, blackboard, have_battery,
+        motion_hold.empty() ? nav_hold : motion_hold);
+      auto state = status;
+      state.battery_sample_age_s = 0.0;
+      state.task_elapsed_s = 0.0;
+      const auto now = Clock::now();
+      if (now >= next_status || state != last_status)
+      {
+        status.stamp = node->now();
+        status_pub->publish(status);
+        next_status = now + std::chrono::seconds(1);
+        last_status = std::move(state);
       }
     }
     catch (const BT::BehaviorTreeException& e)

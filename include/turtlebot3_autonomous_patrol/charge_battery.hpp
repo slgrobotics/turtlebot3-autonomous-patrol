@@ -170,6 +170,45 @@ public:
     return BT::NodeStatus::RUNNING;
   }
 
+  void describe(turtlebot3_autonomous_patrol::msg::PatrolStatus& status) const
+  {
+    if (phase_ != Phase::Plan && candidate_index_ < order_.size())
+    {
+      status.dock_id = candidate().id;
+      status.dock_retry_count = dock_retries_;
+    }
+    status.phase = "docking";
+    switch (phase_)
+    {
+      case Phase::Plan: status.dock_stage = "selecting_dock"; break;
+      case Phase::WaitForDock: status.dock_stage = "waiting_for_dock_server"; break;
+      case Phase::RetryRejected: status.dock_stage = "retrying_rejected_goal"; break;
+      case Phase::Retry: status.dock_stage = "waiting_to_retry"; break;
+      case Phase::PreStage: status.dock_stage = "pre_staging"; break;
+      case Phase::Dock:
+      {
+        std::lock_guard<std::mutex> lock(dock_->mutex);
+        status.dock_stage = dock_stage(dock_->feedback);
+        break;
+      }
+      case Phase::Charge:
+        status.phase = status.dock_stage = "charging";
+        break;
+      case Phase::StopRecharge:
+        status.phase = "charging";
+        status.dock_stage = "stopping_recharge";
+        break;
+      case Phase::WaitForUndock:
+      case Phase::Undock:
+        status.phase = status.dock_stage = "undocking";
+        break;
+      case Phase::Hold:
+        status.phase = "held";
+        status.hold_reason = hold_reason_;
+        break;
+    }
+  }
+
   void onHalted() override
   {
     preparation_.halt();
@@ -503,6 +542,7 @@ private:
     cancel(undock_client_, undock_);
     stop_recharge();
     phase_ = Phase::Hold;
+    hold_reason_ = reason;
     BTLogger::log("ChargeBattery: patrol held — " + reason + ". Check Seggy before restarting patrol.");
     return BT::NodeStatus::RUNNING;
   }
@@ -893,6 +933,7 @@ private:
 
   MotionPreparation preparation_;
   std::shared_ptr<PatrolNavigation> patrol_navigation_;
+  std::string hold_reason_;
   Strategy strategy_{Strategy::Priority};
   bool simulate_recharge_{false};
   std::vector<Candidate> candidates_;

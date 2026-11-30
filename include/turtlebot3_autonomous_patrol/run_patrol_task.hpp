@@ -1,6 +1,8 @@
 // Run a stop's configured executable and relay the log field of its JSON events.
 #pragma once
 
+#include <algorithm>
+#include <limits>
 #include <behaviortree_cpp/action_node.h>
 #include <ament_index_cpp/get_package_prefix.hpp>
 #include <nlohmann/json.hpp>
@@ -23,6 +25,7 @@
 #include <unistd.h>
 #include <vector>
 
+#include "turtlebot3_autonomous_patrol/msg/patrol_status.hpp"
 #include "turtlebot3_autonomous_patrol/bt_logger.hpp"
 
 extern char** environ;
@@ -112,6 +115,22 @@ public:
   {
     const auto entry = catalogue_->tasks.find(stop);
     return entry == catalogue_->tasks.end() ? 0 : entry->second.size();
+  }
+
+  void describe(turtlebot3_autonomous_patrol::msg::PatrolStatus& status) const
+  {
+    if (child_ <= 0)
+    {
+      return;
+    }
+    status.task_name = task_name_;
+    status.task_index = task_index_ + 1;
+    status.task_count = tasks_->size();
+    status.task_elapsed_s = std::chrono::duration<double>(Clock::now() - started_).count();
+    status.task_percent_complete_valid = percent_ >= 0;
+    status.task_percent_complete = std::max(0.0, percent_);
+    status.task_eta_valid = eta_ >= 0;
+    status.task_eta_s = std::max(0.0, eta_);
   }
 
   BT::NodeStatus onStart() override
@@ -228,7 +247,10 @@ private:
       return BT::NodeStatus::FAILURE;
     }
     buffer_.clear();
-    deadline_ = Clock::now() + std::chrono::minutes(5);
+    started_ = Clock::now();
+    deadline_ = started_ + std::chrono::minutes(5);
+    percent_ = eta_ = -1.0;
+    blackboard_->set("patrol_active_task", this);
     BTLogger::log("RunPatrolTask: running " + task_name_ + " at " + stop_ + " (" +
                   std::to_string(task_index_ + 1) + "/" + std::to_string(tasks_->size()) + ")" +
                   (task.enforce_monitoring_timeout ? "" : " — monitoring timeout disabled"));
@@ -294,7 +316,7 @@ private:
     output_ = pipe_fds[0];
   }
 
-  void relay(const std::string& line) const
+  void relay(const std::string& line)
   {
     if (!rclcpp::ok())
     {
@@ -312,6 +334,11 @@ private:
     {
       return;
     }
+    if (kind == "patrol_task_progress")
+    {
+      percent_ = progress_value(event, "percent_complete", 100.0);
+      eta_ = progress_value(event, "eta_s", std::numeric_limits<double>::max());
+    }
     std::istringstream lines(event["log"].get<std::string>());
     std::string message;
     while (std::getline(lines, message))
@@ -321,6 +348,20 @@ private:
         BTLogger::log("RunPatrolTask: " + message, false);
       }
     }
+  }
+
+  static double progress_value(const nlohmann::json& event, const char* key, double upper)
+  {
+    const auto it = event.find(key);
+    if (it != event.end() && it->is_number())
+    {
+      const double value = it->get<double>();
+      if (value >= 0.0 && value <= upper)
+      {
+        return value;
+      }
+    }
+    return -1.0;
   }
 
   void read_output()
@@ -442,7 +483,10 @@ private:
   std::size_t task_index_{0};
   std::string stop_, task_name_, buffer_;
   bool discard_line_{false};
+  Clock::time_point started_{};
   Clock::time_point deadline_{};
+  double percent_{-1.0};
+  double eta_{-1.0};
   pid_t child_{-1};
   int output_{-1};
 };
