@@ -1,0 +1,14 @@
+# pause, resume, or run_task
+string command
+string tool
+string arguments_json
+# continue, commander_choice, or at_stop
+string resume_mode
+string stop_id
+bool external_motion_finished
+---
+string message
+string task_event_json
+---
+string stage
+string task_event_json

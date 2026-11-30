@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """
-Expose Patrol Commander's ROS status and restart action as MCP stdio tools.
+Expose Patrol Commander status, handoff, and configured tasks as MCP stdio tools.
 
 Install the MCP Python SDK (mcp>=1.20,<2) and source the ROS workspace.
 Configure the MCP client to launch this command on Seggy's ROS domain:
@@ -16,6 +16,7 @@ A restart request can cause Seggy to move. The commander owns the handoff.
 import argparse
 import asyncio
 from contextlib import asynccontextmanager
+import json
 import math
 import os
 from queue import Empty, SimpleQueue
@@ -24,7 +25,10 @@ import threading
 import time
 
 from action_msgs.msg import GoalStatus
-from mcp.server.fastmcp import Context, FastMCP
+from mcp import types
+from mcp.server import Server
+from mcp.server.stdio import stdio_server
+import yaml
 import rclpy
 from rclpy.action import ActionClient
 from rclpy.executors import SingleThreadedExecutor
@@ -32,8 +36,9 @@ from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rosidl_runtime_py.convert import message_to_ordereddict
 from sensor_msgs.msg import BatteryState
 
-from turtlebot3_autonomous_patrol.action import RestartPatrol
+from turtlebot3_autonomous_patrol.action import PatrolCommand, RestartPatrol
 from turtlebot3_autonomous_patrol.msg import PatrolStatus
+from turtlebot3_autonomous_patrol.srv import ListPatrolTools
 
 
 class PatrolBridge:
@@ -47,6 +52,9 @@ class PatrolBridge:
             QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
                        durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self.restart = ActionClient(self.node, RestartPatrol, options.restart_action)
+        self.command = ActionClient(self.node, PatrolCommand, '/patrol/command')
+        self.catalogue = self.node.create_client(ListPatrolTools, '/patrol/list_tools')
+        self.tools = {}
         self.executor = SingleThreadedExecutor()
         self.executor.add_node(self.node)
         self.thread = threading.Thread(target=self.executor.spin, name='patrol-mcp-ros')
@@ -102,6 +110,134 @@ def cancel_if_accepted(response):
     return None
 
 
+def input_schema(properties=None, required=()):
+    return {'type': 'object', 'properties': properties or {}, 'required': list(required),
+            'additionalProperties': False}
+
+
+TIMEOUT = {'type': 'number', 'minimum': 1, 'maximum': 3600, 'default': 300}
+EXTERNAL_FINISHED = {
+    'type': 'boolean', 'default': False,
+    'description': 'Confirm all motion requested through other servers has stopped.',
+}
+
+BUILT_INS = (
+    types.Tool(name='get_patrol_status', description='Read the current patrol and battery status.',
+               inputSchema=input_schema(), annotations=types.ToolAnnotations(readOnlyHint=True)),
+    types.Tool(name='list_patrol_stops', description='List the stop IDs in patrol route order.',
+               inputSchema=input_schema(), annotations=types.ToolAnnotations(readOnlyHint=True)),
+    types.Tool(name='restart_patrol_at_stop',
+               description='Interrupt the running patrol and redirect it. Success means Nav2 accepted.',
+               inputSchema=input_schema({
+                   'stop_id': {'type': 'string', 'minLength': 1}, 'timeout_s': TIMEOUT}, ['stop_id'])),
+    types.Tool(name='pause_patrol',
+               description='Pause and wait for Patrol Commander to grant external motion control.',
+               inputSchema=input_schema({'timeout_s': TIMEOUT})),
+    types.Tool(name='resume_patrol',
+               description='Hand control back to Patrol Commander. Use at_stop to select a specific waypoint.',
+               inputSchema=input_schema({
+                   'mode': {'enum': ['continue', 'commander_choice', 'at_stop'], 'default': 'continue'},
+                   'stop_id': {'type': 'string'}, 'external_motion_finished': EXTERNAL_FINISHED,
+                   'timeout_s': TIMEOUT})),
+)
+
+
+async def wait_ros(future):
+    while not future.done():
+        await asyncio.sleep(0.05)
+    return future.result()
+
+
+async def read_catalogue(bridge):
+    try:
+        async with asyncio.timeout(3):
+            while not bridge.catalogue.service_is_ready():
+                await asyncio.sleep(0.1)
+            response = await wait_ros(bridge.catalogue.call_async(ListPatrolTools.Request()))
+    except TimeoutError:
+        bridge.tools = {}
+        return [], 'Patrol catalogue service unavailable'
+    entries = (yaml.safe_load(response.catalogue_yaml) or {}).get('mcp', [])
+    reserved = {tool.name for tool in BUILT_INS}
+    bridge.tools = {entry['tool']: entry for entry in entries
+                    if entry['tool'] not in reserved}
+    return list(response.stop_ids), response.diagnostic
+
+
+def exposed_tool(entry):
+    # Patrol Commander owns the meaning of fixed values. Do not advertise them as inputs.
+    parameters = {key: metadata for key, metadata in entry['parameters'].items()
+                  if 'value' not in metadata}
+    required = [key for key in entry.get('required', []) if key in parameters]
+    parameters['external_motion_finished'] = EXTERNAL_FINISHED
+    return types.Tool(name=entry['tool'], description=entry['description'],
+                      inputSchema=input_schema(parameters, required))
+
+
+async def call_action(client, goal, ctx, timeout, success_outcome):
+    if not client.server_is_ready():
+        return {'outcome': 'unavailable'}
+    updates = SimpleQueue()
+    progress = 0
+    latest_stage = None
+
+    async def wait_for(response):
+        nonlocal progress, latest_stage
+        while True:
+            try:
+                while True:
+                    update = updates.get_nowait()
+                    latest_stage = update.stage
+                    progress += 1
+                    token = ctx.meta.progressToken if ctx.meta else None
+                    if token is not None:
+                        event = getattr(update, 'task_event_json', '')
+                        message = json.loads(event).get('log', latest_stage) if event else latest_stage
+                        await ctx.session.send_progress_notification(token, progress, message=message)
+            except Empty:
+                pass
+            if response.done():
+                return response.result()
+            await asyncio.sleep(0.1)
+
+    response = client.send_goal_async(goal, feedback_callback=lambda message: updates.put(message.feedback))
+    try:
+        async with asyncio.timeout(timeout):
+            handle = await wait_for(response)
+            if not handle.accepted:
+                return {'outcome': 'rejected'}
+            result = await wait_for(handle.get_result_async())
+    except TimeoutError:
+        cancellation = 'requested_if_goal_is_accepted'
+        if response.done():
+            cancel = cancel_if_accepted(response)
+            cancellation = 'no_accepted_goal'
+            if cancel is not None:
+                try:
+                    async with asyncio.timeout(2):
+                        reply = await wait_for(cancel)
+                    cancellation = 'accepted' if reply.goals_canceling else 'not_confirmed'
+                except TimeoutError:
+                    cancellation = 'not_confirmed'
+        else:
+            response.add_done_callback(cancel_if_accepted)
+        return {'outcome': 'timed_out', 'cancellation': cancellation, 'last_stage': latest_stage}
+    except asyncio.CancelledError:
+        response.add_done_callback(cancel_if_accepted)
+        raise
+
+    outcome = {
+        GoalStatus.STATUS_SUCCEEDED: success_outcome,
+        GoalStatus.STATUS_ABORTED: 'aborted',
+        GoalStatus.STATUS_CANCELED: 'canceled',
+    }.get(result.status, 'unknown')
+    event = getattr(result.result, 'task_event_json', '')
+    report = {'outcome': outcome, 'last_stage': latest_stage, 'message': result.result.message}
+    if event:
+        report['task_event'] = json.loads(event)
+    return report
+
+
 def serve(options):
     @asynccontextmanager
     async def lifespan(_server):
@@ -115,81 +251,57 @@ def serve(options):
                 bridge.close()
             rclpy.try_shutdown()
 
-    server = FastMCP('Seggy Patrol', lifespan=lifespan)
+    server = Server('Seggy Patrol', lifespan=lifespan)
 
-    @server.tool()
-    def get_patrol_status(ctx: Context) -> dict:
-        """Read the commander snapshot, including battery, route, task, and docking state."""
-        return ctx.request_context.lifespan_context.get_status()
+    @server.list_tools()
+    async def list_tools():
+        bridge = server.request_context.lifespan_context
+        await read_catalogue(bridge)
+        return [*BUILT_INS, *(exposed_tool(entry) for entry in bridge.tools.values())]
 
-    @server.tool()
-    async def restart_patrol_at_stop(stop_id: str, ctx: Context, timeout_s: float = 300) -> dict:
-        """Request a patrol restart by stop ID. Success means Nav2 accepted, before arrival."""
-        stop_id = stop_id.strip()
-        if not stop_id:
-            raise ValueError('stop_id must not be blank')
-        if not math.isfinite(timeout_s) or not 1 <= timeout_s <= 3600:
-            raise ValueError('timeout_s must be between 1 and 3600 seconds')
+    @server.call_tool()
+    async def call_tool(name, arguments):
+        ctx = server.request_context
+        bridge = ctx.lifespan_context
+        if name == 'get_patrol_status':
+            return bridge.get_status()
+        if name == 'list_patrol_stops':
+            stops, diagnostic = await read_catalogue(bridge)
+            return {'stop_ids': stops, 'diagnostic': diagnostic}
+        if name == 'restart_patrol_at_stop':
+            stop = arguments['stop_id'].strip()
+            if not stop:
+                raise ValueError('stop_id must not be blank')
+            result = await call_action(
+                bridge.restart, RestartPatrol.Goal(stop_id=stop), ctx,
+                arguments.get('timeout_s', 300), 'nav2_goal_accepted')
+            return dict(result, stop_id=stop)
+        if name == 'pause_patrol':
+            return await call_action(bridge.command, PatrolCommand.Goal(command='pause'), ctx,
+                                     arguments.get('timeout_s', 300), 'external_control_granted')
+        if name == 'resume_patrol':
+            goal = PatrolCommand.Goal(
+                command='resume', resume_mode=arguments.get('mode', 'continue'),
+                stop_id=arguments.get('stop_id', ''),
+                external_motion_finished=arguments.get('external_motion_finished', False))
+            return await call_action(bridge.command, goal, ctx, arguments.get('timeout_s', 300),
+                                     'route_resumed')
+        if name not in bridge.tools:
+            await read_catalogue(bridge)
+        if name not in bridge.tools:
+            raise ValueError(f'Unknown or unavailable patrol tool: {name}')
+        task_arguments = dict(arguments)
+        external_finished = task_arguments.pop('external_motion_finished', False)
+        goal = PatrolCommand.Goal(command='run_task', tool=name,
+                                  arguments_json=json.dumps(task_arguments, allow_nan=False),
+                                  external_motion_finished=external_finished)
+        return await call_action(bridge.command, goal, ctx, 600, 'task_completed')
 
-        bridge = ctx.request_context.lifespan_context
-        if not bridge.restart.server_is_ready():
-            return {'stop_id': stop_id, 'outcome': 'unavailable'}
-        stages = SimpleQueue()
-        progress = 0
-        last_stage = None
+    async def run():
+        async with stdio_server() as (reader, writer):
+            await server.run(reader, writer, server.create_initialization_options())
 
-        async def wait_for(response):
-            nonlocal progress, last_stage
-            while True:
-                try:
-                    while True:
-                        last_stage = stages.get_nowait()
-                        progress += 1
-                        await ctx.report_progress(progress, message=last_stage)
-                except Empty:
-                    pass
-                if response.done():
-                    return response.result()
-                await asyncio.sleep(0.1)
-
-        response = bridge.restart.send_goal_async(
-            RestartPatrol.Goal(stop_id=stop_id),
-            feedback_callback=lambda message: stages.put(message.feedback.stage))
-        try:
-            async with asyncio.timeout(timeout_s):
-                handle = await wait_for(response)
-                if not handle.accepted:
-                    return {'stop_id': stop_id, 'outcome': 'rejected'}
-                result = await wait_for(handle.get_result_async())
-        except TimeoutError:
-            cancellation = 'requested_if_goal_is_accepted'
-            if response.done():
-                cancel = cancel_if_accepted(response)
-                cancellation = 'no_accepted_goal'
-                if cancel is not None:
-                    try:
-                        async with asyncio.timeout(2):
-                            reply = await wait_for(cancel)
-                        cancellation = 'accepted' if reply.goals_canceling else 'not_confirmed'
-                    except TimeoutError:
-                        cancellation = 'not_confirmed'
-            else:
-                response.add_done_callback(cancel_if_accepted)
-            return {'stop_id': stop_id, 'outcome': 'timed_out',
-                    'cancellation': cancellation, 'last_stage': last_stage}
-        except asyncio.CancelledError:
-            response.add_done_callback(cancel_if_accepted)
-            raise
-
-        outcome = {
-            GoalStatus.STATUS_SUCCEEDED: 'nav2_goal_accepted',
-            GoalStatus.STATUS_ABORTED: 'aborted',
-            GoalStatus.STATUS_CANCELED: 'canceled',
-        }.get(result.status, 'unknown')
-        return {'stop_id': stop_id, 'outcome': outcome, 'last_stage': last_stage,
-                'message': result.result.message}
-
-    server.run(transport='stdio')
+    asyncio.run(run())
 
 
 def main():

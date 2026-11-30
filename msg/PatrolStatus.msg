@@ -26,3 +26,6 @@ string dock_id
 string dock_stage
 uint32 dock_retry_count
 string hold_reason
+bool route_paused
+string motion_owner
+string pending_command

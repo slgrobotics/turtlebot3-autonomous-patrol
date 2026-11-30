@@ -20,6 +20,8 @@ find_package(builtin_interfaces REQUIRED)
 rosidl_generate_interfaces(${PROJECT_NAME}
   "action/RestartPatrol.action"
   "action/MockArmOperation.action"
+  "action/PatrolCommand.action"
+  "srv/ListPatrolTools.srv"
   "msg/PatrolStatus.msg"
   DEPENDENCIES builtin_interfaces
 )

@@ -39,7 +39,9 @@ public:
       node, "/patrol/restart_at_stop",
       [this](const auto&, auto goal) {
         std::lock_guard<std::mutex> lock(mutex_);
-        if (reserved_ || std::find(stops_.begin(), stops_.end(), goal->stop_id) == stops_.end())
+        bool handoff = false;
+        (void)this->config().blackboard->get("patrol_handoff", handoff);
+        if (handoff || reserved_ || std::find(stops_.begin(), stops_.end(), goal->stop_id) == stops_.end())
         {
           return rclcpp_action::GoalResponse::REJECT;
         }
@@ -80,6 +82,42 @@ public:
     }
   }
 
+  const std::vector<std::string>& stops() const { return stops_; }
+  std::size_t cursor() const { return index_; }
+
+  bool begin_handoff()
+  {
+    std::lock_guard<std::mutex> lock(mutex_);
+    if (reserved_)
+    {
+      return false;
+    }
+    config().blackboard->set("patrol_handoff", true);
+    return true;
+  }
+
+  bool resume_at(const std::string& mode, const std::string& stop, std::size_t saved_cursor)
+  {
+    if (mode == "at_stop")
+    {
+      const auto target = std::find(stops_.begin(), stops_.end(), stop);
+      if (target == stops_.end())
+      {
+        return false;
+      }
+      index_ = target - stops_.begin();
+    }
+    else if (mode == "continue" || mode == "commander_choice")
+    {
+      index_ = mode == "continue" ? saved_cursor : 0;
+    }
+    else
+    {
+      return false;
+    }
+    return true;
+  }
+
   void describe(turtlebot3_autonomous_patrol::msg::PatrolStatus& status)
   {
     std::lock_guard<std::mutex> lock(mutex_);
@@ -101,6 +139,12 @@ public:
       throw BT::RuntimeError("PatrolRoute needs one stop ID per child");
     }
     setStatus(BT::NodeStatus::RUNNING);
+    bool handoff = false;
+    (void)config().blackboard->get("patrol_handoff", handoff);
+    if (handoff)
+    {
+      return BT::NodeStatus::RUNNING;
+    }
     bool restart = false;
     {
       std::lock_guard<std::mutex> lock(mutex_);

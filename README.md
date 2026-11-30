@@ -253,6 +253,34 @@ The MCP client launches it as a subprocess over stdio.
   cancellation. A committed restart can continue if the commander rejects
   cancellation. This tool can cause the robot to move.
 
+The MCP server also exposes `list_patrol_stops`, `pause_patrol`, and
+`resume_patrol`. Wait for `external_control_granted` before using a separate
+ROS MCP server to move the robot. Finish any external motion before calling
+`resume_patrol` with `external_motion_finished: true`. Resume with `continue`
+to retry the interrupted stop, `at_stop` with a `stop_id` to rejoin at a
+specific waypoint, or `commander_choice` to start at the configured route
+head after any required charging cycle.
+
+At startup Patrol Commander locates and runs the installed
+`articubot_one mcp_yaml_generator.sh`. The generator's script list determines
+which tools are eligible for exposure. Entries that need deployment settings
+such as a Piper model, recorded WAV, or named arm endpoint are exposed once
+those settings are present in a matching task in `patrol_tasks_file`.
+Patrol Commander fixes those values before advertising the tool. If the generator is
+unavailable, normal patrol still runs.
+
+An exposed task can be called independently of the route. Patrol Commander waits for a
+safe handoff, runs one invocation, and leaves the route paused afterward.
+Finish external motion and pass `external_motion_finished: true` if you
+already hold external control. A task requested during docking or charging
+waits for the battery cycle to finish. If low battery interrupts an on-demand
+task, Patrol Commander stops it and charges while the route stays paused. While an
+external client holds motion control, Patrol Commander waits for handback before docking.
+
+The ROS interfaces for this are `/patrol/list_tools` and the
+`/patrol/command` action. The action accepts `pause`, `resume`, or `run_task`.
+The existing `/patrol/restart_at_stop` action still redirects a running route.
+
 ## Automatic docking and charging
 
 When the battery falls below `low_battery_threshold`, the battery branch pauses

@@ -134,6 +134,19 @@ public:
     status.task_eta_s = std::max(0.0, eta_);
   }
 
+  BT::NodeStatus start_invocation(const std::string& file, const std::string& name,
+                                  const std::string& executable, bool controls_motion)
+  {
+    task_file_ = file;
+    stop_ = "mcp_task";
+    invocation_ = {{name, executable, "1", true, controls_motion}};
+    tasks_ = &invocation_;
+    task_index_ = 0;
+    return start_next_task();
+  }
+
+  const std::string& latest_event() const { return latest_event_; }
+
   BT::NodeStatus onStart() override
   {
     if (!getInput<std::string>("stop", stop_))
@@ -146,6 +159,7 @@ public:
       return BT::NodeStatus::SUCCESS;
     }
 
+    task_file_ = catalogue_->path;
     tasks_ = &entry->second;
     task_index_ = 0;
     return start_next_task();
@@ -245,6 +259,7 @@ private:
   {
     const auto& task = (*tasks_)[task_index_];
     task_name_ = task.name;
+    latest_event_.clear();
     try
     {
       start_process(task.executable, task.index_argument);
@@ -303,7 +318,7 @@ private:
       attributes_ready = true;
       check_system(posix_spawnattr_setpgroup(&attributes, 0), "set process group");
       check_system(posix_spawnattr_setflags(&attributes, POSIX_SPAWN_SETPGROUP), "set spawn flags");
-      char* argv[] = {executable.data(), catalogue_->path.data(), stop_.data(),
+      char* argv[] = {executable.data(), task_file_.data(), stop_.data(),
                       index.empty() ? nullptr : index.data(), nullptr};
       check_system(posix_spawn(&child_, executable.c_str(), &actions, &attributes, argv, environ),
                    "posix_spawn");
@@ -342,6 +357,7 @@ private:
     {
       return;
     }
+    latest_event_ = event.dump();
     if (kind == "patrol_task_progress")
     {
       percent_ = progress_value(event, "percent_complete", 100.0);
@@ -503,7 +519,8 @@ private:
   std::shared_ptr<Catalogue> catalogue_;
   const std::vector<Task>* tasks_{nullptr};
   std::size_t task_index_{0};
-  std::string stop_, task_name_, buffer_;
+  std::string stop_, task_name_, buffer_, task_file_, latest_event_;
+  std::vector<Task> invocation_;
   bool discard_line_{false};
   Clock::time_point started_{};
   Clock::time_point deadline_{};

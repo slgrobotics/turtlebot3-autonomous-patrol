@@ -32,6 +32,7 @@
 #include "turtlebot3_autonomous_patrol/charge_battery.hpp"
 #include "turtlebot3_autonomous_patrol/run_patrol_task.hpp"
 #include "turtlebot3_autonomous_patrol/patrol_route.hpp"
+#include "turtlebot3_autonomous_patrol/patrol_commands.hpp"
 
 namespace
 {
@@ -143,7 +144,6 @@ int main(int argc, char** argv)
     RCLCPP_FATAL(node->get_logger(), "Could not load patrol tree: %s", error.what());
     return 1;
   }
-  std::thread spin_thread([&executor]() { executor.spin(); });
   RCLCPP_INFO(node->get_logger(), "Patrol tree loaded from %s", xml_path.c_str());
   BTLogger::log("======== Started Patrol Commander. Patrol tree loaded from " + xml_path);
 
@@ -151,6 +151,7 @@ int main(int argc, char** argv)
   // try/catch prevents one bad node from crashing the whole commander
   std::vector<PatrolRoute*> routes;
   std::vector<CheckBattery*> battery_checks;
+  std::vector<ChargeBattery*> chargers;
   tree.applyVisitor([&](BT::TreeNode* bt_node) {
     if (auto* route = dynamic_cast<PatrolRoute*>(bt_node))
     {
@@ -160,6 +161,10 @@ int main(int argc, char** argv)
     {
       battery_checks.push_back(battery);
     }
+    if (auto* charger = dynamic_cast<ChargeBattery*>(bt_node))
+    {
+      chargers.push_back(charger);
+    }
   });
   // Avoid starting a stow for patrol before the first reading can select docking.
   const bool wait_for_battery = node->has_parameter("require_nav2_preparation") &&
@@ -167,6 +172,8 @@ int main(int argc, char** argv)
   const auto navigation = PatrolNavigation::get(blackboard);
   const auto status_pub = node->create_publisher<Status>(
     "/patrol/status", rclcpp::QoS(1).reliable().transient_local());
+  PatrolCommands commands(node, blackboard, routes.size() == 1 ? routes.front() : nullptr);
+  std::thread spin_thread([&executor]() { executor.spin(); });
   using Clock = std::chrono::steady_clock;
   auto next_status = Clock::now();
   Status last_status;
@@ -189,7 +196,27 @@ int main(int argc, char** argv)
       const bool have_battery = !wait_for_battery ||
         std::all_of(battery_checks.begin(), battery_checks.end(),
           [](CheckBattery* check) { return check->has_reading(); });
-      if (motion_hold.empty() && have_battery)
+      Status battery;
+      for (auto* check : battery_checks)
+      {
+        check->describe(battery);
+      }
+      Status charging;
+      for (const auto* charger : chargers)
+      {
+        if (charger->status() == BT::NodeStatus::RUNNING)
+        {
+          charger->describe(charging);
+        }
+      }
+      const std::string nav_hold = nav_stop == PatrolNavigation::StopState::Unconfirmed ?
+        "previous navigation stop was not confirmed" : "";
+      const auto& hold = !motion_hold.empty() ? motion_hold :
+                         !nav_hold.empty() ? nav_hold : charging.hold_reason;
+      const bool charging_active = !charging.phase.empty();
+      const bool battery_priority = battery.charge_required || charging_active;
+      commands.tick(tree, battery_priority, charging_active, have_battery, hold);
+      if (motion_hold.empty() && have_battery && commands.allow_tree_tick(battery_priority))
       {
         tree.tickOnce();
       }
@@ -197,10 +224,9 @@ int main(int argc, char** argv)
       {
         BTLogger::log("CheckBattery: waiting for a valid battery reading before arm preparation");
       }
-      const auto nav_hold = nav_stop == PatrolNavigation::StopState::Unconfirmed ?
-        "previous navigation stop was not confirmed" : "";
       auto status = patrol_status(tree, blackboard, have_battery,
         motion_hold.empty() ? nav_hold : motion_hold);
+      commands.describe(status);
       auto state = status;
       state.battery_sample_age_s = 0.0;
       state.task_elapsed_s = 0.0;
