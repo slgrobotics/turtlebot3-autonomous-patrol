@@ -138,6 +138,17 @@ public:
     yaml = YAML::Dump(result);
   }
 
+  std::vector<std::string> tool_names() const
+  {
+    std::vector<std::string> names;
+    names.reserve(tools_.size());
+    for (const auto& entry : tools_)
+    {
+      names.push_back(entry.first);
+    }
+    return names;
+  }
+
   Invocation invocation(const std::string& tool_name, const std::string& arguments) const
   {
     const auto found = tools_.find(tool_name);

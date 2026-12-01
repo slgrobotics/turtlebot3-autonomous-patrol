@@ -276,6 +276,10 @@ those settings are present in a matching task in `patrol_tasks_file`.
 Patrol Commander fixes those values before advertising the tool. If the generator is
 unavailable, normal patrol still runs.
 
+The Articubot One arm script exports `stow_arm`, `wave_hello`, and
+`point_forward`. Each tool becomes available when the task file has a
+matching arm operation preset. The mock arm can test all three.
+
 An exposed task can be called independently of the route. Patrol Commander waits for a
 safe handoff, runs one invocation, and leaves the route paused afterward.
 Finish external motion and pass `external_motion_finished: true` if you
@@ -381,7 +385,7 @@ stops:
 > - rotation - [patrol_rotate_at_stop.py](https://github.com/slgrobotics/articubot_one/blob/lyrical/scripts/patrol_rotate_at_stop.py)
 > - wait - [patrol_wait_at_stop.py](https://github.com/slgrobotics/articubot_one/blob/lyrical/scripts/patrol_wait_at_stop.py)
 > - voice announcements - [patrol_say_at_stop.py](https://github.com/slgrobotics/articubot_one/blob/lyrical/scripts/patrol_say_at_stop.py)
-> - stow arm for travel - [patrol_prepare_for_nav2.py](https://github.com/slgrobotics/articubot_one/blob/lyrical/scripts/patrol_prepare_for_nav2.py) - also see [patrol_mock_arm.py](https://github.com/slgrobotics/turtlebot3-autonomous-patrol/blob/lyrical/scripts/patrol_mock_arm.py)
+> - stow arm for travel - [patrol_arm_operation.py](https://github.com/slgrobotics/articubot_one/blob/lyrical/scripts/patrol_arm_operation.py) - also see [patrol_mock_arm.py](https://github.com/slgrobotics/turtlebot3-autonomous-patrol/blob/lyrical/scripts/patrol_mock_arm.py)
 > - configuration example - [patrol_four_rooms_sim.tasks.yaml](https://github.com/slgrobotics/articubot_one/blob/lyrical/robots/seggy/config/patrol_four_rooms_sim.tasks.yaml)
 
 The commander resolves `executable` as `package executable` in the sourced ROS workspace. For a task list it passes the absolute catalogue path, stop key, and one-based task index as three positional arguments. It runs the entries in YAML order and waits for each one to exit successfully before starting the next. A legacy single-task mapping still receives only the catalogue path and stop key. The example's rotation fields belong to the script. The commander uses the stop key, `name`, `executable`, and optional `enforce_monitoring_timeout`.

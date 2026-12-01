@@ -36,6 +36,15 @@ public:
       RCLCPP_WARN(node->get_logger(), "Patrol tool catalogue unavailable: %s", error.what());
     }
 
+    // Keep these names in sync with the MCP adapter's built-in tools.
+    std::string tools = "get_patrol_status, list_patrol_stops, restart_patrol_at_stop, "
+                        "pause_patrol, resume_patrol";
+    for (const auto& name : catalogue_.tool_names())
+    {
+      tools += ", " + name;
+    }
+    RCLCPP_INFO(node->get_logger(), "MCP tools: %s", tools.c_str());
+
     list_ = node->create_service<Catalogue>("/patrol/list_tools",
       [this](const std::shared_ptr<Catalogue::Request>, std::shared_ptr<Catalogue::Response> response) {
         response->catalogue_yaml = catalogue_.yaml;
