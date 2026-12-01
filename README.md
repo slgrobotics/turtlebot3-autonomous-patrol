@@ -291,6 +291,28 @@ header are rejected.
 
 ### MCP tools
 
+Patrol Commander lists its available MCP tools at startup. This example is
+from Seggy's four-rooms simulation.
+
+| Tool | Description |
+| --- | --- |
+| `get_patrol_status` | Read the current patrol and battery status. |
+| `list_patrol_stops` | List the stop IDs in patrol route order. |
+| `restart_patrol_at_stop` | Interrupt the running patrol and redirect it. Success means Nav2 accepted. |
+| `pause_patrol` | Pause and wait for Patrol Commander to grant external motion control. |
+| `plan_nav_route` | Check whether Nav2 can plan a path from the current pose without moving. |
+| `set_nav_goal` | Navigate to a map pose while patrol is paused. Success means arrival. |
+| `resume_patrol` | Hand control back to Patrol Commander. Use `at_stop` to select a specific waypoint. |
+| `play_with_aplay` | Play a prerecorded WAV through the host speaker. |
+| `point_forward` | Point forward using the configured arm controller. |
+| `rotate_in_place` | Turn Seggy in place and measure the rotation with wheel odometry. |
+| `say_with_espeak_ng` | Speak text using eSpeak NG on the Patrol Commander host. |
+| `say_with_flite` | Synthesize speech with Flite and play it through the host speaker. |
+| `say_with_piper` | Synthesize speech with Piper and play it through the host speaker. |
+| `stow_arm` | Run the configured arm stow operation and wait for confirmation. |
+| `wait_at_stop` | Wait for a configured duration using elapsed real time. |
+| `wave_hello` | Wave hello using the configured arm controller. |
+
 - `get_patrol_status` returns the latest structured snapshot and its freshness,
   including the last reported SoC, battery sample age, thresholds, and the
   commander's latched charging decision.
