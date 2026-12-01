@@ -162,14 +162,6 @@ public:
     {
       resetChildren();
       index_ = target_;
-      bool task_stop_unconfirmed = false;
-      (void)config().blackboard->get("patrol_task_stop_unconfirmed", task_stop_unconfirmed);
-      if (task_stop_unconfirmed)
-      {
-        std::lock_guard<std::mutex> lock(mutex_);
-        finish("stop-task motion stop was not confirmed", false);
-        return BT::NodeStatus::RUNNING;
-      }
     }
 
     const auto stopped = navigation_->stop_state();

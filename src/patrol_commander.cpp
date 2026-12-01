@@ -183,12 +183,9 @@ int main(int argc, char** argv)
     try
     {
       const auto nav_stop = navigation->stop_state();
-      bool stop_unconfirmed = false;
-      (void)blackboard->get("patrol_task_stop_unconfirmed", stop_unconfirmed);
       bool preparation_failed = false;
       (void)blackboard->get("patrol_preparation_failed", preparation_failed);
-      const std::string motion_hold = stop_unconfirmed ? "stop-task motion stop was not confirmed" :
-        preparation_failed ? "preparation task failed" : "";
+      const std::string motion_hold = preparation_failed ? "previous navigation stop was not confirmed" : "";
       for (auto* route : routes)
       {
         route->poll_request(motion_hold);

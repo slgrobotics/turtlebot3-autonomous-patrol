@@ -437,7 +437,19 @@ For progress reporting, print one JSON object per stdout line. The commander acc
 {"event":"patrol_task_progress","version":1,"stop":"south_yard","name":"Rotate once left","elapsed_s":20.0,"eta_s":2,"percent_complete":93.2,"log":"Rotated 335.5° of 360°"}
 ```
 
-The process exit status determines success. Exit code `0` means success, and the XML example skips the remaining tasks at that stop and advances after an ordinary task failure. By default, the commander enforces a five-minute watchdog per task. Set `enforce_monitoring_timeout: false` on an individual task to allow longer runs. The commander still monitors process exit and sends `SIGTERM` on interruption, including when the battery gate starts docking. The watchdog setting leaves the script’s own timeout in effect. Set `controls_motion: false` only for tasks such as speech and waits that cannot move the base or arm. Once such a task exits, patrol can continue even if it was terminated by a signal. Tasks default to `controls_motion: true`. Motion tasks should stop and confirm that motion has ceased before exiting, use `130` for a clean cancellation, and use `3` if they cannot confirm a stop. Patrol holds for inspection if the task cannot stop cleanly.
+The process exit status determines success. Exit code `0` means success. The
+patrol XML skips the remaining tasks at a stop after a task fails or times
+out and advances the route. A failed or timed-out preparation task is
+logged, and the requested move proceeds. An on-demand task still reports
+failure to its caller.
+
+By default, the commander enforces a five-minute watchdog per task. Set
+`enforce_monitoring_timeout: false` to allow a longer run. The script's own
+timeout still applies. On interruption or watchdog expiry, the commander
+gives the process group up to four seconds after `SIGTERM` and one more
+second after `SIGKILL`. Motion tasks should stop motion on cancellation and
+report exit code `130` for clean cancellation or `3` when confirmation is
+missing. The commander logs an unconfirmed exit and continues.
 
 > **Note:** Keep Nav2 actions under Patrol Commander’s ownership and give *at_stop tasks* control of local operations such as rotating, moving an arm, or reading sensors (no Nav2 calls).
 > That keeps navigation and docking under the same supervisor when low battery interrupts a task.

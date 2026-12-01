@@ -39,7 +39,6 @@ class RunPatrolTask : public BT::StatefulActionNode
     std::string executable;
     std::string index_argument;
     bool enforce_monitoring_timeout;
-    bool controls_motion;
   };
   struct Catalogue
   {
@@ -135,11 +134,11 @@ public:
   }
 
   BT::NodeStatus start_invocation(const std::string& file, const std::string& name,
-                                  const std::string& executable, bool controls_motion)
+                                  const std::string& executable)
   {
     task_file_ = file;
     stop_ = "mcp_task";
-    invocation_ = {{name, executable, "1", true, controls_motion}};
+    invocation_ = {{name, executable, "1", true}};
     tasks_ = &invocation_;
     task_index_ = 0;
     return start_next_task();
@@ -183,33 +182,21 @@ public:
         }
         return BT::NodeStatus::SUCCESS;
       }
-      if ((WIFEXITED(status) && WEXITSTATUS(status) == motion_stop_unconfirmed_exit_code) ||
-          (!WIFEXITED(status) && controls_motion()))
-      {
-        return hold_for_motion_check();
-      }
-      BTLogger::log("RunPatrolTask: " + task_name_ + (WIFEXITED(status)
-        ? " exited with code " + std::to_string(WEXITSTATUS(status))
-        : " was terminated by signal " + std::to_string(WTERMSIG(status))));
+      log_exit(status);
       return BT::NodeStatus::FAILURE;
     }
     if (result < 0 && errno != EINTR)
     {
-      if (errno == ECHILD)
-      {
-        child_ = -1;
-        finish_output();
-        return hold_for_motion_check();
-      }
       const auto error = std::error_code(errno, std::generic_category()).message();
-      if (!stop_task()) return BT::NodeStatus::RUNNING;
+      stop_task();
       BTLogger::log("RunPatrolTask: could not supervise " + task_name_ + " — " + error);
       return BT::NodeStatus::FAILURE;
     }
     if ((*tasks_)[task_index_].enforce_monitoring_timeout && Clock::now() >= deadline_)
     {
       BTLogger::log("RunPatrolTask: timed out waiting for " + task_name_);
-      return stop_task() ? BT::NodeStatus::FAILURE : BT::NodeStatus::RUNNING;
+      stop_task();
+      return BT::NodeStatus::FAILURE;
     }
     return BT::NodeStatus::RUNNING;
   }
@@ -220,8 +207,6 @@ public:
   }
 
 private:
-  static constexpr int motion_stop_unconfirmed_exit_code = 3;
-
   static Task load_task(const YAML::Node& task, const std::string& stop,
                         const std::string& index)
   {
@@ -245,14 +230,8 @@ private:
       throw BT::RuntimeError("Patrol task executable is not available: ", path.string());
     }
     const auto monitoring_timeout = task["enforce_monitoring_timeout"];
-    const auto motion = task["controls_motion"];
-    const bool controls_motion = motion ? motion.as<bool>() : true;
-    if (stop == "prepare_for_nav2" && !controls_motion)
-    {
-      throw BT::RuntimeError("prepare_for_nav2 must retain motion stop confirmation");
-    }
     return {task_name, path.string(), index,
-            monitoring_timeout ? monitoring_timeout.as<bool>() : true, controls_motion};
+            monitoring_timeout ? monitoring_timeout.as<bool>() : true};
   }
 
   BT::NodeStatus start_next_task()
@@ -462,57 +441,59 @@ private:
         if (errno == ECHILD) child_ = -1;
         return false;
       }
+      if (Clock::now() >= deadline) break;
       std::this_thread::sleep_for(std::chrono::milliseconds(25));
     } while (Clock::now() < deadline);
     return false;
   }
 
-  BT::NodeStatus hold_for_motion_check()
+  void log_exit(int status) const
   {
-    blackboard_->set("patrol_task_stop_unconfirmed", true);
-    if (rclcpp::ok())
-    {
-      BTLogger::log("RunPatrolTask: task stop was not confirmed; check Seggy before restarting patrol");
-    }
-    return BT::NodeStatus::RUNNING;
+    BTLogger::log("RunPatrolTask: " + task_name_ + (WIFEXITED(status)
+      ? " exited with code " + std::to_string(WEXITSTATUS(status))
+      : " was terminated by signal " + std::to_string(WTERMSIG(status))));
   }
 
-  bool controls_motion() const
-  {
-    return (*tasks_)[task_index_].controls_motion;
-  }
-
-  bool stop_task()
+  void stop_task()
   {
     if (child_ <= 0)
     {
-      return true;
+      return;
     }
-    // Give motion tasks time to cancel and confirm that the robot stopped.
-    const auto process_group = child_;
-    ::kill(-process_group, SIGTERM);
     int status = 0;
-    const bool motion = controls_motion();
-    bool exited = wait_for_exit(std::chrono::seconds(4), status);
+    bool exited = wait_for_exit(Clock::duration::zero(), status);
     if (!exited && child_ > 0)
     {
-      ::kill(-process_group, SIGKILL);
+      ::kill(-child_, SIGTERM);
+      exited = wait_for_exit(std::chrono::seconds(4), status);
+    }
+    if (!exited && child_ > 0)
+    {
+      ::kill(-child_, SIGKILL);
       exited = wait_for_exit(std::chrono::seconds(1), status);
     }
-    const bool explicit_hold = exited && WIFEXITED(status) &&
-      WEXITSTATUS(status) == motion_stop_unconfirmed_exit_code;
-    const bool stopped = exited && !explicit_hold && (!motion ||
-      (WIFEXITED(status) && (WEXITSTATUS(status) == 0 || WEXITSTATUS(status) == 130)));
-    if (!stopped)
+    if (child_ > 0)
     {
-      hold_for_motion_check();
-    }
-    else if (!motion && WIFSIGNALED(status))
-    {
-      BTLogger::log("RunPatrolTask: interrupted " + task_name_ + " (no motion commanded)");
+      // Reap a slow child without blocking the behavior tree or losing its PID.
+      std::thread([pid = child_]() {
+        int status = 0;
+        while (::waitpid(pid, &status, 0) < 0 && errno == EINTR) {}
+      }).detach();
+      child_ = -1;
     }
     finish_output();
-    return stopped;
+    if (!rclcpp::ok())
+    {
+      return;
+    }
+    if (!exited)
+    {
+      BTLogger::log("RunPatrolTask: " + task_name_ + " exit was not confirmed during cleanup");
+    }
+    else if (!WIFEXITED(status) || (WEXITSTATUS(status) != 0 && WEXITSTATUS(status) != 130))
+    {
+      log_exit(status);
+    }
   }
 
   BT::Blackboard::Ptr blackboard_;

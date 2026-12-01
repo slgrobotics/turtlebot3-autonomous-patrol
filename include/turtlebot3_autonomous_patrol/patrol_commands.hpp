@@ -171,10 +171,8 @@ public:
         paused_ = true;
         BTLogger::log("PatrolCommands: patrol paused for " + goal->command);
       }
-      bool stop_unconfirmed = false;
-      (void)board_->get("patrol_task_stop_unconfirmed", stop_unconfirmed);
       const auto nav_stop = navigation_->stop_state();
-      if (stop_unconfirmed || nav_stop == PatrolNavigation::StopState::Unconfirmed)
+      if (nav_stop == PatrolNavigation::StopState::Unconfirmed)
       {
         finish(request, "previous motion stop could not be confirmed", false);
         return;
@@ -202,8 +200,7 @@ public:
       }
       external_ = false;
       write_task_file(invocation_->task_yaml);
-      const auto state = runner_->start_invocation(task_path_, invocation_->name, invocation_->executable,
-                                                   invocation_->controls_motion);
+      const auto state = runner_->start_invocation(task_path_, invocation_->name, invocation_->executable);
       if (state == BT::NodeStatus::RUNNING)
       {
         running_ = true;

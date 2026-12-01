@@ -3,7 +3,7 @@
 #include "turtlebot3_autonomous_patrol/patrol_navigation.hpp"
 #include "turtlebot3_autonomous_patrol/run_patrol_task.hpp"
 
-// A fresh preparation run grants permission for one commander-owned move.
+// Run preparation before each commander-owned move.
 class MotionPreparation
 {
 public:
@@ -57,12 +57,11 @@ public:
     }
     task_->haltNode();
     board_->set("patrol_preparation_running", false);
-    if (status == BT::NodeStatus::SUCCESS)
+    if (status != BT::NodeStatus::SUCCESS)
     {
-      return true;
+      BTLogger::log("PrepareForNav2: preparation task failed; continuing");
     }
-    block("preparation task failed");
-    return false;
+    return true;
   }
 
   void halt()
