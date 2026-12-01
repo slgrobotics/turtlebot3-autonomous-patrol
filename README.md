@@ -8,13 +8,13 @@ Back to [Main Project Home](https://github.com/slgrobotics/articubot_one/wiki)
 > - This is a fork of the original package; please refer to the [original repository](https://github.com/OmarAds2002/turtlebot3-autonomous-patrol).
 > - All credit and copyright belong to the original [author](https://github.com/OmarAds2002).
 > - The following features were added:
->   - Robust, continuous patrolling with stops at designated coordinates
+>   - Robust, continuous patrolling with recovery, tracing and feedback
 >   - Recharging at designated docks (under Nav2 *docking* control)
 >   - Executing scripts at stops (e.g., voice announcements, rotations)
 >   - Safe operation of implements (e.g., robotic arms), when available
 >   - Exposing *tools* for an MCP server
 >   - An MCP server for LLMs (supporting *stdout* or *HTTP* modes)
->   - **The idea is to let LLMs command the robot through Patrol Commander at a higher level of abstraction than Nav2**
+>   - **The idea is to let LLMs command the robot through Patrol Commander - at a higher level of abstraction than Nav2**
 > - Details on my experiments with this package are available in the [Patrol README](https://github.com/slgrobotics/articubot_one/blob/lyrical/README_patrol.md).
 > - Visit my [main project wiki](https://github.com/slgrobotics/articubot_one/wiki) for more information.
 
@@ -26,7 +26,7 @@ Back to [Main Project Home](https://github.com/slgrobotics/articubot_one/wiki)
 - [The custom nodes](#the-custom-nodes)
   - [Restart patrol at a named stop](#restart-patrol-at-a-named-stop)
 - [Patrol status and MCP](#patrol-status-and-mcp)
-  - [Streamable HTTP](streamable-http) 
+  - [Streamable HTTP](#streamable-http) 
   - [MCP tools](#mcp-tools)
 - [Automatic docking and charging](#automatic-docking-and-charging)
 - [Run custom scripts at patrol stops](#run-custom-scripts-at-patrol-stops)
