@@ -301,6 +301,18 @@ header are rejected.
   cancellation. A committed restart can continue if the commander rejects
   cancellation. This tool can cause the robot to move.
 
+- `plan_nav_route` asks Nav2 to plan from the robot's current pose without
+  commanding movement. It takes map `x` and `y` in meters, optional `yaw_deg`
+  (defaults to the current map heading), and `timeout_s` (defaults to 10).
+  A successful result includes `path_length_m`. Reachability describes the
+  planner's result at the time of the call.
+- `set_nav_goal` accepts the same pose arguments and waits for arrival
+  (default timeout 300 seconds). Call `pause_patrol` first and wait for
+  `external_control_granted`. Pass `external_motion_finished: true` once the
+  base is free of external commands. Patrol Commander runs travel preparation
+  and owns the Nav2 goal. Low battery can interrupt the move. The route stays
+  paused until a `resume_patrol` call.
+
 The MCP server also exposes `list_patrol_stops`, `pause_patrol`, and
 `resume_patrol`. Wait for `external_control_granted` before using a separate
 ROS MCP server to move the robot. Finish any external motion before calling

@@ -1,11 +1,15 @@
 #pragma once
 
+#include <algorithm>
 #include <filesystem>
+#include <iterator>
 #include <optional>
+#include <utility>
 
 #include <behaviortree_cpp/bt_factory.h>
 #include "turtlebot3_autonomous_patrol/action/patrol_command.hpp"
 #include "turtlebot3_autonomous_patrol/patrol_route.hpp"
+#include "turtlebot3_autonomous_patrol/navigate_to_room.hpp"
 #include "turtlebot3_autonomous_patrol/patrol_tool_catalogue.hpp"
 #include "turtlebot3_autonomous_patrol/run_patrol_task.hpp"
 #include "turtlebot3_autonomous_patrol/srv/list_patrol_tools.hpp"
@@ -21,10 +25,11 @@ public:
   PatrolCommands(const rclcpp::Node::SharedPtr& node, BT::Blackboard::Ptr board, PatrolRoute* route)
     : board_(std::move(board)), route_(route), navigation_(PatrolNavigation::get(board_))
   {
+    BT::NodeConfiguration config;
+    config.blackboard = board_;
+    navigator_ = std::make_unique<NavigateToRoom>("OnDemandNavigation", config);
     try
     {
-      BT::NodeConfiguration config;
-      config.blackboard = board_;
       runner_ = std::make_unique<RunPatrolTask>("OnDemandPatrolTask", config);
       PatrolToolCatalogue loaded;
       loaded.load(node->get_parameter("patrol_tasks_file").as_string());
@@ -36,14 +41,33 @@ public:
       RCLCPP_WARN(node->get_logger(), "Patrol tool catalogue unavailable: %s", error.what());
     }
 
-    // Keep these names in sync with the MCP adapter's built-in tools.
-    std::string tools = "get_patrol_status, list_patrol_stops, restart_patrol_at_stop, "
-                        "pause_patrol, resume_patrol";
-    for (const auto& name : catalogue_.tool_names())
+    // Keep the built-in names and descriptions in sync with the MCP adapter.
+    static constexpr std::pair<const char*, const char*> built_ins[] = {
+      {"get_patrol_status", "Read the current patrol and battery status."},
+      {"list_patrol_stops", "List the stop IDs in patrol route order."},
+      {"restart_patrol_at_stop",
+       "Interrupt the running patrol and redirect it. Success means Nav2 accepted."},
+      {"pause_patrol", "Pause and wait for Patrol Commander to grant external motion control."},
+      {"plan_nav_route", "Check whether Nav2 can plan a path from the current pose without moving."},
+      {"set_nav_goal", "Navigate to a map pose while patrol is paused. Success means arrival."},
+      {"resume_patrol",
+       "Hand control back to Patrol Commander. Use at_stop to select a specific waypoint."},
+    };
+    const auto logger = node->get_logger();
+    RCLCPP_INFO(logger, "MCP tools:");
+    for (const auto& [name, description] : built_ins)
     {
-      tools += ", " + name;
+      RCLCPP_INFO(logger, "    %s: %s", name, description);
     }
-    RCLCPP_INFO(node->get_logger(), "MCP tools: %s", tools.c_str());
+    for (const auto& [name, description] : catalogue_.tool_descriptions())
+    {
+      const auto reserved = std::any_of(std::begin(built_ins), std::end(built_ins),
+        [&name](const auto& tool) { return name == tool.first; });
+      if (!reserved)
+      {
+        RCLCPP_INFO(logger, "    %s: %s", name.c_str(), description.c_str());
+      }
+    }
 
     list_ = node->create_service<Catalogue>("/patrol/list_tools",
       [this](const std::shared_ptr<Catalogue::Request>, std::shared_ptr<Catalogue::Response> response) {
@@ -59,7 +83,8 @@ public:
       [this](const auto&, const auto goal) {
         std::lock_guard<std::mutex> lock(mutex_);
         if (reserved_ || !route_ ||
-            (goal->command != "pause" && goal->command != "resume" && goal->command != "run_task"))
+            (goal->command != "pause" && goal->command != "resume" && goal->command != "run_task" &&
+             goal->command != "set_nav_goal"))
         {
           return rclcpp_action::GoalResponse::REJECT;
         }
@@ -79,12 +104,13 @@ public:
     {
       runner_->onHalted();
     }
+    if (navigating_) navigator_->onHalted();
     remove_task_file();
   }
 
   bool allow_tree_tick(bool battery_priority) const
   {
-    return !paused_ || (!external_ && !running_ && battery_priority);
+    return !paused_ || (!external_ && !running_ && !navigating_ && battery_priority);
   }
 
   void describe(turtlebot3_autonomous_patrol::msg::PatrolStatus& status)
@@ -98,7 +124,8 @@ public:
     }
     if (paused_ && status.hold_reason.empty() && status.dock_stage.empty())
     {
-      status.phase = running_ ? "running_on_demand_task" : "paused";
+      status.phase = navigating_ ? "navigating_on_demand" :
+        running_ ? "running_on_demand_task" : "paused";
     }
   }
 
@@ -124,7 +151,24 @@ public:
         {
           runner_->onHalted();
         }
+        if (navigating_) navigator_->onHalted();
         finish(request, hold.empty() ? "request canceled" : hold, false);
+        return;
+      }
+      if (navigating_)
+      {
+        if (battery_priority)
+        {
+          navigator_->onHalted();
+          finish(request, "navigation interrupted by low battery", false);
+          return;
+        }
+        report_navigation(request, navigator_->onRunning());
+        return;
+      }
+      if (goal->command == "set_nav_goal")
+      {
+        start_navigation(request, *goal, have_battery, battery_priority);
         return;
       }
       if (running_ && battery_priority)
@@ -217,11 +261,55 @@ public:
       {
         runner_->onHalted();
       }
+      if (navigating_) navigator_->onHalted();
       finish(request, error.what(), false);
     }
   }
 
 private:
+  void start_navigation(const std::shared_ptr<Handle>& request, const Action::Goal& goal,
+                        bool have_battery, bool battery_priority)
+  {
+    if (!paused_ || (external_ && !goal.external_motion_finished))
+    {
+      finish(request, "pause patrol and confirm external motion has finished", false);
+      return;
+    }
+    if (!have_battery || battery_priority)
+    {
+      finish(request, "battery gate prevents on-demand navigation", false);
+      return;
+    }
+    if (navigation_->stop_state() != PatrolNavigation::StopState::Ready)
+    {
+      finish(request, "previous Nav2 goal has not ended", false);
+      return;
+    }
+    const auto arguments = nlohmann::json::parse(goal.arguments_json);
+    const auto read_number = [&arguments](const char* key) {
+      const auto value = arguments.at(key).get<double>();
+      if (!std::isfinite(value)) throw std::invalid_argument(std::string(key) + " must be finite");
+      return value;
+    };
+    const auto x = read_number("x");
+    const auto y = read_number("y");
+    const auto yaw = arguments.contains("yaw_deg") ? std::optional{read_number("yaw_deg")} : std::nullopt;
+    external_ = false;
+    navigating_ = true;
+    report_navigation(request, navigator_->start_on_demand(x, y, yaw));
+  }
+
+  void report_navigation(const std::shared_ptr<Handle>& request, BT::NodeStatus status)
+  {
+    if (status == BT::NodeStatus::RUNNING)
+    {
+      feedback(request, navigator_->on_demand_progress());
+      return;
+    }
+    const auto arrived = status == BT::NodeStatus::SUCCESS;
+    finish(request, arrived ? "arrived at navigation goal" : "navigation failed", arrived);
+  }
+
   void resume(const std::shared_ptr<Handle>& request, const Action::Goal& goal)
   {
     if (!paused_)
@@ -232,6 +320,11 @@ private:
     if (external_ && !goal.external_motion_finished)
     {
       finish(request, "confirm that external motion has finished before resuming", false);
+      return;
+    }
+    if (navigation_->stop_state() != PatrolNavigation::StopState::Ready)
+    {
+      finish(request, "previous Nav2 goal has not ended", false);
       return;
     }
     if (!route_->resume_at(goal.resume_mode, goal.stop_id, saved_cursor_))
@@ -266,6 +359,7 @@ private:
       result->task_event_json = runner_->latest_event();
     }
     running_ = false;
+    navigating_ = false;
     invocation_.reset();
     remove_task_file();
     board_->set("patrol_handoff", paused_);
@@ -317,11 +411,13 @@ private:
   std::shared_ptr<PatrolNavigation> navigation_;
   PatrolToolCatalogue catalogue_;
   std::unique_ptr<RunPatrolTask> runner_;
+  std::unique_ptr<NavigateToRoom> navigator_;
   std::mutex mutex_;
   bool reserved_{false};
   bool paused_{false};
   bool external_{false};
   bool running_{false};
+  bool navigating_{false};
   std::size_t saved_cursor_{0};
   std::shared_ptr<Handle> request_;
   std::optional<PatrolToolCatalogue::Invocation> invocation_;

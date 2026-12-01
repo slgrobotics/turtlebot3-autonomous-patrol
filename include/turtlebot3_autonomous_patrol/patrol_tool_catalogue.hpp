@@ -11,6 +11,7 @@
 #include <spawn.h>
 #include <sstream>
 #include <signal.h>
+#include <utility>
 #include <vector>
 #include <stdexcept>
 #include <string>
@@ -138,15 +139,15 @@ public:
     yaml = YAML::Dump(result);
   }
 
-  std::vector<std::string> tool_names() const
+  std::vector<std::pair<std::string, std::string>> tool_descriptions() const
   {
-    std::vector<std::string> names;
-    names.reserve(tools_.size());
-    for (const auto& entry : tools_)
+    std::vector<std::pair<std::string, std::string>> descriptions;
+    descriptions.reserve(tools_.size());
+    for (const auto& [name, tool] : tools_)
     {
-      names.push_back(entry.first);
+      descriptions.emplace_back(name, tool.descriptor["description"].as<std::string>(""));
     }
-    return names;
+    return descriptions;
   }
 
   Invocation invocation(const std::string& tool_name, const std::string& arguments) const

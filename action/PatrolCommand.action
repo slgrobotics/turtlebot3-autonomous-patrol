@@ -1,6 +1,7 @@
-# pause, resume, or run_task
+# pause, resume, run_task, or set_nav_goal
 string command
 string tool
+# Task arguments or map x, y and optional yaw_deg for set_nav_goal.
 string arguments_json
 # continue, commander_choice, or at_stop
 string resume_mode

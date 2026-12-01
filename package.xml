@@ -13,6 +13,7 @@
   <exec_depend>python3-yaml</exec_depend>
   <exec_depend>action_msgs</exec_depend>
   <exec_depend>rosidl_runtime_py</exec_depend>
+  <exec_depend>tf2_ros_py</exec_depend>
   <member_of_group>rosidl_interface_packages</member_of_group>
   <depend>behaviortree_cpp</depend>
   <depend>rclcpp</depend>

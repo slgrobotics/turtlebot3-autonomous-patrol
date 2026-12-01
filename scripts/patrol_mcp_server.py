@@ -30,17 +30,21 @@ import threading
 import time
 
 from action_msgs.msg import GoalStatus
+from geometry_msgs.msg import PoseStamped
 from mcp import types
 from mcp.server import Server
 from mcp.server.stdio import stdio_server
+from nav2_msgs.action import ComputePathThroughPoses
 import yaml
 import rclpy
 from rclpy.action import ActionClient
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.signals import SignalHandlerOptions
+from rclpy.time import Time
 from rosidl_runtime_py.convert import message_to_ordereddict
 from sensor_msgs.msg import BatteryState
+from tf2_ros import Buffer, TransformException, TransformListener
 
 from turtlebot3_autonomous_patrol.action import PatrolCommand, RestartPatrol
 from turtlebot3_autonomous_patrol.msg import PatrolStatus
@@ -58,6 +62,11 @@ class PatrolBridge:
             QoSProfile(depth=1, reliability=ReliabilityPolicy.RELIABLE,
                        durability=DurabilityPolicy.TRANSIENT_LOCAL))
         self.restart = ActionClient(self.node, RestartPatrol, options.restart_action)
+        # Patrol navigation and dock selection use ComputePathToPose's separate goal queue.
+        self.plan = ActionClient(self.node, ComputePathThroughPoses, '/compute_path_through_poses')
+        self.planning_lock = asyncio.Lock()
+        self.transforms = Buffer()
+        self.transform_listener = TransformListener(self.transforms, self.node)
         self.command = ActionClient(self.node, PatrolCommand, '/patrol/command')
         self.catalogue = self.node.create_client(ListPatrolTools, '/patrol/list_tools')
         self.tools = {}
@@ -127,6 +136,12 @@ EXTERNAL_FINISHED = {
     'description': 'Confirm all motion requested through other servers has stopped.',
 }
 
+NAV_POSE = {
+    'x': {'type': 'number', 'description': 'Map X coordinate in meters.'},
+    'y': {'type': 'number', 'description': 'Map Y coordinate in meters.'},
+    'yaw_deg': {'type': 'number', 'description': 'Map heading in degrees. Defaults to current heading.'},
+}
+
 BUILT_INS = (
     types.Tool(name='get_patrol_status', description='Read the current patrol and battery status.',
                inputSchema=input_schema(), annotations=types.ToolAnnotations(readOnlyHint=True)),
@@ -139,6 +154,15 @@ BUILT_INS = (
     types.Tool(name='pause_patrol',
                description='Pause and wait for Patrol Commander to grant external motion control.',
                inputSchema=input_schema({'timeout_s': TIMEOUT})),
+    types.Tool(name='plan_nav_route',
+               description='Check whether Nav2 can plan a path from the current pose without moving.',
+               inputSchema=input_schema({**NAV_POSE, 'timeout_s': {**TIMEOUT, 'default': 10}},
+                                        ['x', 'y']),
+               annotations=types.ToolAnnotations(readOnlyHint=True)),
+    types.Tool(name='set_nav_goal',
+               description='Navigate to a map pose while patrol is paused. Success means arrival.',
+               inputSchema=input_schema({**NAV_POSE, 'timeout_s': TIMEOUT,
+                                         'external_motion_finished': EXTERNAL_FINISHED}, ['x', 'y'])),
     types.Tool(name='resume_patrol',
                description='Hand control back to Patrol Commander. Use at_stop to select a specific waypoint.',
                inputSchema=input_schema({
@@ -178,6 +202,79 @@ def exposed_tool(entry):
     parameters['external_motion_finished'] = EXTERNAL_FINISHED
     return types.Tool(name=entry['tool'], description=entry['description'],
                       inputSchema=input_schema(parameters, required))
+
+
+def nav_arguments(arguments):
+    pose = {key: float(arguments[key]) for key in NAV_POSE if key in arguments}
+    if not all(math.isfinite(value) for value in pose.values()):
+        raise ValueError('Navigation coordinates and heading must be finite')
+    return pose
+
+
+async def plan_nav_route(bridge, arguments):
+    pose = nav_arguments(arguments)
+    if not bridge.plan.server_is_ready():
+        return {'outcome': 'planner_unavailable', 'reachable': None}
+
+    target = PoseStamped()
+    target.header.frame_id = 'map'
+    target.pose.position.x = pose['x']
+    target.pose.position.y = pose['y']
+    if 'yaw_deg' in pose:
+        half_yaw = math.radians(pose['yaw_deg']) / 2
+        target.pose.orientation.z = math.sin(half_yaw)
+        target.pose.orientation.w = math.cos(half_yaw)
+    else:
+        try:
+            transform = bridge.transforms.lookup_transform('map', 'base_footprint', Time())
+        except TransformException:
+            return {'outcome': 'current_map_heading_unavailable', 'reachable': None}
+        target.pose.orientation = transform.transform.rotation
+
+    goal = ComputePathThroughPoses.Goal()
+    goal.goals.header.frame_id = 'map'
+    goal.goals.goals = [target]
+    if bridge.planning_lock.locked():
+        return {'outcome': 'planner_busy', 'reachable': None}
+    async with bridge.planning_lock:
+        return await compute_path(bridge.plan, goal, arguments.get('timeout_s', 10))
+
+
+async def compute_path(client, goal, timeout):
+    response = client.send_goal_async(goal)
+    try:
+        async with asyncio.timeout(timeout):
+            handle = await wait_ros(response)
+            if not handle.accepted:
+                return {'outcome': 'planner_rejected', 'reachable': None}
+            result = await wait_ros(handle.get_result_async())
+    except TimeoutError:
+        response.add_done_callback(cancel_if_accepted)
+        return {'outcome': 'timed_out', 'reachable': None}
+    except asyncio.CancelledError:
+        response.add_done_callback(cancel_if_accepted)
+        raise
+
+    data = result.result
+    if (result.status == GoalStatus.STATUS_SUCCEEDED and data.error_code == data.NONE
+            and data.last_reached_index == data.ALL_GOALS and data.path.poses):
+        positions = [point.pose.position for point in data.path.poses]
+        length = sum(math.hypot(b.x - a.x, b.y - a.y) for a, b in zip(positions, positions[1:]))
+        return {'outcome': 'path_found', 'reachable': True, 'path_length_m': length,
+                'pose_count': len(positions)}
+    outcomes = {
+        data.NO_VALID_PATH: 'no_path', data.START_OUTSIDE_MAP: 'start_outside_map',
+        data.GOAL_OUTSIDE_MAP: 'goal_outside_map', data.START_OCCUPIED: 'start_occupied',
+        data.GOAL_OCCUPIED: 'goal_occupied',
+    }
+    outcome = outcomes.get(data.error_code)
+    if outcome is None:
+        outcome = 'timed_out' if data.error_code == data.TIMEOUT else 'planning_failed'
+        reachable = None
+    else:
+        reachable = False
+    return {'outcome': outcome, 'reachable': reachable, 'error_code': data.error_code,
+            'message': data.error_msg}
 
 
 async def call_action(client, goal, ctx, timeout, success_outcome):
@@ -287,6 +384,14 @@ def make_server(bridge):
         if name == 'pause_patrol':
             return await call_action(bridge.command, PatrolCommand.Goal(command='pause'), ctx,
                                      arguments.get('timeout_s', 300), 'external_control_granted')
+        if name == 'plan_nav_route':
+            return await plan_nav_route(bridge, arguments)
+        if name == 'set_nav_goal':
+            goal = PatrolCommand.Goal(
+                command='set_nav_goal', arguments_json=json.dumps(nav_arguments(arguments)),
+                external_motion_finished=arguments.get('external_motion_finished', False))
+            return await call_action(bridge.command, goal, ctx, arguments.get('timeout_s', 300),
+                                     'arrived')
         if name == 'resume_patrol':
             goal = PatrolCommand.Goal(
                 command='resume', resume_mode=arguments.get('mode', 'continue'),

@@ -12,6 +12,7 @@
 #include <iomanip>
 #include <memory>
 #include <mutex>
+#include <optional>
 #include <sstream>
 #include <string>
 #include <utility>
@@ -81,27 +82,74 @@ public:
   // first tick: read coordinates, build goal, send to Nav2
   BT::NodeStatus onStart() override
   {
+    on_demand_ = false;
     const auto label = getInput<std::string>("label");
     label_ = label && !label.value().empty() ? label.value() : "patrol stop";
     config().blackboard->set("patrol_active_stop_label", label_);
+    if (!getInput<double>("x", goal_x_) || !getInput<double>("y", goal_y_))
+    {
+      throw BT::RuntimeError("missing required input [x] or [y]");
+    }
     preparing_ = true;
     return onRunning();
+  }
+
+  BT::NodeStatus start_on_demand(double x, double y, std::optional<double> yaw_deg)
+  {
+    on_demand_ = true;
+    goal_x_ = x;
+    goal_y_ = y;
+    yaw_deg_ = yaw_deg;
+    label_ = "on-demand goal";
+    preparing_ = true;
+    return onRunning();
+  }
+
+  std::string on_demand_progress() const
+  {
+    if (preparing_) return "preparing for navigation";
+    if (goal_future_.valid()) return "waiting for Nav2 goal acceptance";
+    std::ostringstream message;
+    message << "navigating" << std::fixed;
+    append_progress(message);
+    return message.str();
   }
 
 private:
   BT::NodeStatus start_motion()
   {
-    if (!getInput<double>("x", goal_x_) || !getInput<double>("y", goal_y_))
-    {
-      throw BT::RuntimeError("missing required input [x] or [y]");
-    }
     auto goal_msg = NavigateToPose::Goal();
     goal_msg.pose.header.frame_id = "map";
     goal_msg.pose.pose.position.x = goal_x_;
     goal_msg.pose.pose.position.y = goal_y_;
     goal_msg.pose.pose.orientation.w = 1.0;  // identity quaternion
 
-    if (!action_client_->wait_for_action_server(std::chrono::seconds(20)))
+    if (on_demand_)
+    {
+      if (yaw_deg_)
+      {
+        const auto half_yaw = *yaw_deg_ * std::acos(-1.0) / 360.0;
+        goal_msg.pose.pose.orientation.z = std::sin(half_yaw);
+        goal_msg.pose.pose.orientation.w = std::cos(half_yaw);
+      }
+      else
+      {
+        try
+        {
+          goal_msg.pose.pose.orientation =
+            transforms_->buffer.lookupTransform("map", "base_footprint", tf2::TimePointZero)
+            .transform.rotation;
+        }
+        catch (const tf2::TransformException&)
+        {
+          BTLogger::log("NavigateToRoom: FAILURE — current map heading unavailable");
+          return BT::NodeStatus::FAILURE;
+        }
+      }
+    }
+
+    if (!(on_demand_ ? action_client_->action_server_is_ready() :
+          action_client_->wait_for_action_server(std::chrono::seconds(20))))
     {
       BTLogger::log("NavigateToRoom: FAILURE — Nav2 server unavailable");
       return BT::NodeStatus::FAILURE;
@@ -157,7 +205,7 @@ public:
         return BT::NodeStatus::FAILURE;
       }
 
-      ++navigation_->accepted_patrol_goals;
+      if (!on_demand_) ++navigation_->accepted_patrol_goals;
       // goal accepted — start polling for result
       result_future_ = action_client_->async_get_result(goal_handle_);
     }
@@ -173,7 +221,7 @@ public:
       if (result.code == rclcpp_action::ResultCode::SUCCEEDED)
       {
         std::string stop_id;
-        if (config().blackboard->get("patrol_active_stop_id", stop_id))
+        if (!on_demand_ && config().blackboard->get("patrol_active_stop_id", stop_id))
         {
           config().blackboard->set("patrol_last_arrived_stop_id", stop_id);
         }
@@ -295,6 +343,8 @@ private:
   std::shared_ptr<PatrolNavigation> navigation_;
   MotionPreparation preparation_;
   bool preparing_{false};
+  bool on_demand_{false};
+  std::optional<double> yaw_deg_;
   rclcpp::Node::SharedPtr node_;
   rclcpp_action::Client<NavigateToPose>::SharedPtr action_client_;
   std::shared_future<GoalHandle::SharedPtr> goal_future_;
