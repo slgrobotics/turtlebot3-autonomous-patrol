@@ -14,6 +14,7 @@ Back to [Main Project Home](https://github.com/slgrobotics/articubot_one/wiki)
 >   - Safe operation of implements (e.g., robotic arms), when available
 >   - Exposing *tools* for an MCP server
 >   - An MCP server for LLMs (supporting *stdout* or *HTTP* modes)
+>   - **The idea is to let LLMs command the robot through Patrol Commander at a higher level of abstraction than Nav2**
 > - Details on my experiments with this package are available in the [Patrol README](https://github.com/slgrobotics/articubot_one/blob/lyrical/README_patrol.md).
 > - Visit my [main project wiki](https://github.com/slgrobotics/articubot_one/wiki) for more information.
 
@@ -25,6 +26,8 @@ Back to [Main Project Home](https://github.com/slgrobotics/articubot_one/wiki)
 - [The custom nodes](#the-custom-nodes)
   - [Restart patrol at a named stop](#restart-patrol-at-a-named-stop)
 - [Patrol status and MCP](#patrol-status-and-mcp)
+  - [Streamable HTTP](streamable-http) 
+  - [MCP tools](#mcp-tools)
 - [Automatic docking and charging](#automatic-docking-and-charging)
 - [Run custom scripts at patrol stops](#run-custom-scripts-at-patrol-stops)
 - [Three patterns worth stealing](#three-patterns-worth-stealing)
@@ -292,26 +295,26 @@ header are rejected.
 ### MCP tools
 
 Patrol Commander lists its available MCP tools at startup. This example is
-from Seggy's four-rooms simulation.
+from Seggy's four-rooms simulation:
 
 | Tool | Description |
 | --- | --- |
 | `get_patrol_status` | Read the current patrol and battery status. |
-| `list_patrol_stops` | List the stop IDs in patrol route order. |
-| `restart_patrol_at_stop` | Interrupt the running patrol and redirect it. Success means Nav2 accepted. |
 | `pause_patrol` | Pause and wait for Patrol Commander to grant external motion control. |
 | `plan_nav_route` | Check whether Nav2 can plan a path from the current pose without moving. |
 | `set_nav_goal` | Navigate to a map pose while patrol is paused. Success means arrival. |
 | `resume_patrol` | Hand control back to Patrol Commander. Use `at_stop` to select a specific waypoint. |
-| `play_with_aplay` | Play a prerecorded WAV through the host speaker. |
-| `point_forward` | Point forward using the configured arm controller. |
+| `restart_patrol_at_stop` | Interrupt the running patrol and redirect it. Success means Nav2 accepted. |
+| `list_patrol_stops` | List the stop IDs in patrol route order. |
+| `wait_at_stop` | Wait for a configured duration using elapsed real time. |
 | `rotate_in_place` | Turn Seggy in place and measure the rotation with wheel odometry. |
+| `play_with_aplay` | Play a prerecorded WAV through the host speaker. |
 | `say_with_espeak_ng` | Speak text using eSpeak NG on the Patrol Commander host. |
 | `say_with_flite` | Synthesize speech with Flite and play it through the host speaker. |
 | `say_with_piper` | Synthesize speech with Piper and play it through the host speaker. |
+| `wave_hello` | Wave hello using the configured robotic arm controller. |
+| `point_forward` | Point forward using the configured arm controller. |
 | `stow_arm` | Run the configured arm stow operation and wait for confirmation. |
-| `wait_at_stop` | Wait for a configured duration using elapsed real time. |
-| `wave_hello` | Wave hello using the configured arm controller. |
 
 - `get_patrol_status` returns the latest structured snapshot and its freshness,
   including the last reported SoC, battery sample age, thresholds, and the
@@ -344,16 +347,17 @@ specific waypoint, or `commander_choice` to start at the configured route
 head after any required charging cycle.
 
 At startup Patrol Commander locates and runs the installed
-`articubot_one mcp_yaml_generator.sh`. The generator's script list determines
-which tools are eligible for exposure. Entries that need deployment settings
-such as a Piper model, recorded WAV, or named arm endpoint are exposed once
+*articubot_one* [mcp_yaml_generator.sh](https://github.com/slgrobotics/articubot_one/blob/lyrical/scripts/mcp_yaml_generator.sh).
+The generator's script list determines which tools are eligible for exposure.
+Entries that need deployment settings such as a Piper model, recorded WAV, or named arm endpoint are exposed once
 those settings are present in a matching task in `patrol_tasks_file`.
 Patrol Commander fixes those values before advertising the tool. If the generator is
 unavailable, normal patrol still runs.
 
-The Articubot One arm script exports `stow_arm`, `wave_hello`, and
-`point_forward`. Each tool becomes available when the task file has a
-matching arm operation preset. The mock arm can test all three.
+The *articubot_one* [patrol_arm_operation.py](https://github.com/slgrobotics/articubot_one/blob/lyrical/scripts/patrol_arm_operation.py) script exports `stow_arm`, `wave_hello`, and
+`point_forward`.
+Each tool becomes available when the task file has a matching arm operation preset.
+The [mock arm](https://github.com/slgrobotics/turtlebot3-autonomous-patrol/blob/lyrical/scripts/patrol_mock_arm.py) can test all three.
 
 An exposed task can be called independently of the route. Patrol Commander waits for a
 safe handoff, runs one invocation, and leaves the route paused afterward.
@@ -437,7 +441,7 @@ Use [`RunPatrolTask`](include/turtlebot3_autonomous_patrol/run_patrol_task.hpp) 
 </Sequence>
 ```
 
-Set the commander's `patrol_tasks_file` ROS parameter to the task catalogue path. The following entry uses the rotation executable installed by Articubot One.
+Set the commander's `patrol_tasks_file` ROS parameter to the task catalogue path. The following entry uses the rotation executable installed by *articubot_one*.
 
 ```yaml
 stops:
