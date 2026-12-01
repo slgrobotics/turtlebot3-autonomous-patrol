@@ -14,7 +14,7 @@ Back to [Main Project Home](https://github.com/slgrobotics/articubot_one/wiki)
 >   - Safe operation of implements (e.g., robotic arms), when available
 >   - Exposing *tools* for an MCP server
 >   - An MCP server for LLMs (supporting *stdout* or *HTTP* modes)
->   - **The idea is to let LLMs command the robot through Patrol Commander - at a higher level of abstraction than Nav2**
+>   - **The idea is to let LLMs command the robot through Patrol Commander - at a higher level of abstraction than [Nav2](https://github.com/slgrobotics/articubot_one/wiki/ROS2-and-AI-Experiments)**
 > - Details on my experiments with this package are available in the [Patrol README](https://github.com/slgrobotics/articubot_one/blob/lyrical/README_patrol.md).
 > - Visit my [main project wiki](https://github.com/slgrobotics/articubot_one/wiki) for more information.
 
@@ -293,6 +293,9 @@ trusted clients at the network boundary. Requests with a browser Origin
 header are rejected.
 
 ### MCP tools
+
+> - The idea is to let LLMs command the robot through Patrol Commander - at a higher level of abstraction than Nav2.
+> - See [my ROS2 and AI Experiments notes](https://github.com/slgrobotics/articubot_one/wiki/ROS2-and-AI-Experiments) for commanding robot from LLM at Nav2 abstraction level. 
 
 Patrol Commander lists its available MCP tools at startup. This example is
 from Seggy's four-rooms simulation:
