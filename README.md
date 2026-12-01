@@ -191,7 +191,8 @@ Check the validity flags before using SoC, task percentage, or ETA. A battery
 reading becomes stale after ten seconds. The snapshot stamp uses ROS time.
 
 The optional MCP server runs on a machine that can see Seggy's ROS 2 topics.
-The MCP client launches it as a subprocess over stdio.
+The MCP client can launch it as a subprocess over stdio or connect to a
+running server over Streamable HTTP.
 [MCP Python SDK](https://github.com/modelcontextprotocol/python-sdk)
 
 1. Install the SDK in a virtual environment with access to system Python packages.
@@ -249,6 +250,46 @@ The MCP client launches it as a subprocess over stdio.
 
 4. Reload the MCP client and ask it to show Seggy's patrol status and battery
    SoC. This calls `get_patrol_status` without moving Seggy.
+
+### Streamable HTTP
+
+Install the Python virtual environment and MCP SDK once. The
+`--system-site-packages` option lets the environment use system Python packages
+needed by ROS.
+
+```bash
+sudo apt install python3-venv
+python3 -m venv --system-site-packages "$HOME/patrol-mcp-env"
+"$HOME/patrol-mcp-env/bin/python" -m pip install 'mcp>=1.20,<2'
+```
+
+After building the patrol package, run these commands in the terminal that
+will host the server. Use the same ROS domain and discovery settings as
+Patrol Commander.
+
+```bash
+cd "$HOME/robot_ws"
+source /opt/ros/lyrical/setup.bash
+source install/setup.bash
+source "$HOME/patrol-mcp-env/bin/activate"
+ros2 run turtlebot3_autonomous_patrol patrol_mcp_server.py --transport streamable-http
+```
+
+Set the MCP client's transport to Streamable HTTP and its URL to
+`http://seggy.local:9001/mcp`, replacing `seggy.local` with the hostname
+or IP of the machine running the server. The adapter listens on all IPv4
+interfaces by default. Use `--host` and `--port` to override the bind address
+or port. All client sessions share one ROS connection.
+
+Leave the server running and call `get_patrol_status` from the MCP client
+to verify the connection and read Seggy's patrol phase and battery status.
+
+The HTTP listener has no built-in authentication. Anyone who can reach it
+with an MCP client can call tools that move the robot. Restrict access to
+trusted clients at the network boundary. Requests with a browser Origin
+header are rejected.
+
+### MCP tools
 
 - `get_patrol_status` returns the latest structured snapshot and its freshness,
   including the last reported SoC, battery sample age, thresholds, and the

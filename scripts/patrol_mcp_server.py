@@ -1,15 +1,20 @@
 #!/usr/bin/env python3
 """
-Expose Patrol Commander status, handoff, and configured tasks as MCP stdio tools.
+Expose Patrol Commander status, handoff, and configured tasks over MCP.
 
 Install the MCP Python SDK (mcp>=1.20,<2) and source the ROS workspace.
 Configure the MCP client to launch this command on Seggy's ROS domain:
 
     ros2 run turtlebot3_autonomous_patrol patrol_mcp_server.py
 
+For Streamable HTTP on port 9001 at /mcp:
+
+    ros2 run turtlebot3_autonomous_patrol patrol_mcp_server.py --transport streamable-http
+
+HTTP listens on all IPv4 interfaces by default and has no built-in authentication.
 Alternatively, use the Python interpreter from a virtual environment that
-can import rclpy and the generated patrol interfaces. The MCP client owns
-stdin and stdout. Startup settings and diagnostics appear on stderr.
+can import rclpy and the generated patrol interfaces. In stdio mode the MCP
+client owns stdin and stdout. Startup settings and diagnostics appear on stderr.
 A restart request can cause Seggy to move. The commander owns the handoff.
 """
 
@@ -33,6 +38,7 @@ import rclpy
 from rclpy.action import ActionClient
 from rclpy.executors import SingleThreadedExecutor
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
+from rclpy.signals import SignalHandlerOptions
 from rosidl_runtime_py.convert import message_to_ordereddict
 from sensor_msgs.msg import BatteryState
 
@@ -238,31 +244,33 @@ async def call_action(client, goal, ctx, timeout, success_outcome):
     return report
 
 
-def serve(options):
-    @asynccontextmanager
-    async def lifespan(_server):
-        rclpy.init(args=[])
-        bridge = None
-        try:
-            bridge = PatrolBridge(options)
-            yield bridge
-        finally:
-            if bridge is not None:
-                bridge.close()
-            rclpy.try_shutdown()
+@asynccontextmanager
+async def ros_bridge(options):
+    # Uvicorn owns process signals in HTTP mode.
+    handlers = (SignalHandlerOptions.NO if options.transport == 'streamable-http'
+                else SignalHandlerOptions.ALL)
+    rclpy.init(args=[], signal_handler_options=handlers)
+    bridge = None
+    try:
+        bridge = PatrolBridge(options)
+        yield bridge
+    finally:
+        if bridge is not None:
+            bridge.close()
+        rclpy.try_shutdown()
 
-    server = Server('Seggy Patrol', lifespan=lifespan)
+
+def make_server(bridge):
+    server = Server('Seggy Patrol')
 
     @server.list_tools()
     async def list_tools():
-        bridge = server.request_context.lifespan_context
         await read_catalogue(bridge)
         return [*BUILT_INS, *(exposed_tool(entry) for entry in bridge.tools.values())]
 
     @server.call_tool()
     async def call_tool(name, arguments):
         ctx = server.request_context
-        bridge = ctx.lifespan_context
         if name == 'get_patrol_status':
             return bridge.get_status()
         if name == 'list_patrol_stops':
@@ -297,26 +305,78 @@ def serve(options):
                                   external_motion_finished=external_finished)
         return await call_action(bridge.command, goal, ctx, 600, 'task_completed')
 
-    async def run():
-        async with stdio_server() as (reader, writer):
-            await server.run(reader, writer, server.create_initialization_options())
+    return server
 
-    asyncio.run(run())
+
+async def serve_http(server, options):
+    import uvicorn
+    from mcp.server.streamable_http_manager import StreamableHTTPSessionManager
+    from starlette.applications import Starlette
+    from starlette.datastructures import Headers
+    from starlette.responses import PlainTextResponse
+    from starlette.routing import Route
+
+    sessions = StreamableHTTPSessionManager(server)
+
+    class McpEndpoint:
+        async def __call__(self, scope, receive, send):
+            # This endpoint is for native MCP clients. Reject browser origins,
+            # including requests sent by a web page to a LAN address.
+            if 'origin' in Headers(scope=scope):
+                await PlainTextResponse('Browser origins are not allowed', status_code=403)(
+                    scope, receive, send)
+                return
+            await sessions.handle_request(scope, receive, send)
+
+    @asynccontextmanager
+    async def lifespan(_app):
+        async with sessions.run():
+            yield
+
+    app = Starlette(routes=[Route('/mcp', McpEndpoint())], lifespan=lifespan)
+    config = uvicorn.Config(app, host=options.host, port=options.port,
+                            workers=1, timeout_graceful_shutdown=5)
+    http_server = uvicorn.Server(config)
+    await http_server.serve()
+    if not http_server.started:
+        raise SystemExit(1)
+
+
+async def serve(options):
+    async with ros_bridge(options) as bridge:
+        server = make_server(bridge)
+        if options.transport == 'streamable-http':
+            await serve_http(server, options)
+        else:
+            async with stdio_server() as (reader, writer):
+                await server.run(reader, writer, server.create_initialization_options())
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--transport', choices=('stdio', 'streamable-http'), default='stdio',
+                        help='MCP transport (default: stdio)')
+    parser.add_argument('--host', default='0.0.0.0', help='HTTP bind address (default: 0.0.0.0)')
+    parser.add_argument('--port', type=int, default=9001, help='HTTP port (default: 9001)')
     parser.add_argument('--status-topic', default='/patrol/status')
     parser.add_argument('--restart-action', default='/patrol/restart_at_stop')
     parser.add_argument('--status-stale-s', type=float, default=3.0)
     options = parser.parse_args()
     if not math.isfinite(options.status_stale_s) or options.status_stale_s <= 0:
         parser.error('--status-stale-s must be a finite positive number')
-    print(f'Patrol MCP configuration: status_topic={options.status_topic!r}, '
+    if not 1 <= options.port <= 65535:
+        parser.error('--port must be between 1 and 65535')
+    http_settings = (f'host={options.host!r}, port={options.port}, '
+                     if options.transport == 'streamable-http' else '')
+    print(f'Patrol MCP configuration: transport={options.transport!r}, {http_settings}'
+          f'status_topic={options.status_topic!r}, '
           f'restart_action={options.restart_action!r}, status_stale_s={options.status_stale_s}',
           file=sys.stderr, flush=True)
     os.environ["RCUTILS_LOGGING_USE_STDOUT"] = "0"
-    serve(options)
+    try:
+        asyncio.run(serve(options))
+    except KeyboardInterrupt:
+        pass
 
 
 if __name__ == '__main__':
