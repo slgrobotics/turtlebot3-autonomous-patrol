@@ -51,6 +51,29 @@ from turtlebot3_autonomous_patrol.msg import PatrolStatus
 from turtlebot3_autonomous_patrol.srv import ListPatrolTools
 
 
+def command_name(command):
+    return {'pause': 'pause_patrol', 'resume': 'resume_patrol'}.get(command, command)
+
+
+def describe_last_command(command):
+    if not command['command']:
+        return None
+    result = {
+        'command': command_name(command['command']),
+        'outcome': command['outcome'],
+        'message': command['message'],
+        'finished_at': command['finished_at'],
+    }
+    for key in ('tool', 'stop_id', 'resume_mode'):
+        if command[key]:
+            result[key] = command[key]
+    if command['has_target_pose']:
+        result['target_pose'] = {'frame_id': 'map', 'x': command['target_x'], 'y': command['target_y']}
+        if command['has_target_yaw']:
+            result['target_pose']['yaw_deg'] = command['target_yaw_deg']
+    return result
+
+
 class PatrolBridge:
     def __init__(self, options):
         self.options = options
@@ -91,6 +114,12 @@ class PatrolBridge:
         age = time.monotonic() - received_at
         result = dict(snapshot, available=True, status_age_s=round(age, 3),
                       status_fresh=age < self.options.status_stale_s)
+        pause = snapshot['pause_context']
+        result['pause_context'] = (
+            dict(pause, command=command_name(pause['command']),
+                 continue_stop_id=pause['continue_stop_id'] or None)
+            if result['route_paused'] else None)
+        result['last_command'] = describe_last_command(snapshot['last_command'])
         if result['battery_received']:
             result['battery_sample_age_s'] = round(result['battery_sample_age_s'] + age, 3)
             result['battery_fresh'] &= result['battery_sample_age_s'] < 10

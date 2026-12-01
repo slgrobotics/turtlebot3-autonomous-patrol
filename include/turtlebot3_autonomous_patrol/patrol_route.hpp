@@ -262,7 +262,15 @@ private:
   {
     auto result = std::make_shared<Action::Result>();
     result->message = message;
-    if (request_->is_canceling())
+    const bool canceled = request_->is_canceling();
+    turtlebot3_autonomous_patrol::msg::PatrolCommandResult command;
+    command.command = "restart_patrol_at_stop";
+    command.stop_id = request_->get_goal()->stop_id;
+    command.outcome = canceled ? "canceled" : success ? "nav2_goal_accepted" : "aborted";
+    command.message = message;
+    command.finished_at = rclcpp::Clock(RCL_SYSTEM_TIME).now();
+    config().blackboard->set("patrol_last_command", command);
+    if (canceled)
     {
       request_->canceled(result);
     }

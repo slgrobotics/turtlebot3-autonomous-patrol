@@ -117,6 +117,8 @@ public:
   {
     std::lock_guard<std::mutex> lock(mutex_);
     status.route_paused = paused_;
+    status.pause_context = pause_context_;
+    (void)board_->get("patrol_last_command", status.last_command);
     status.motion_owner = external_ ? "external" : "patrol_commander";
     if (request_)
     {
@@ -213,6 +215,12 @@ public:
         saved_cursor_ = route_->cursor();
         tree.haltTree();
         paused_ = true;
+        pause_context_.command = goal->command;
+        pause_context_.started_at = rclcpp::Clock(RCL_SYSTEM_TIME).now();
+        if (saved_cursor_ < route_->stops().size())
+        {
+          pause_context_.continue_stop_id = route_->stops()[saved_cursor_];
+        }
         BTLogger::log("PatrolCommands: patrol paused for " + goal->command);
       }
       const auto nav_stop = navigation_->stop_state();
@@ -270,6 +278,20 @@ private:
   void start_navigation(const std::shared_ptr<Handle>& request, const Action::Goal& goal,
                         bool have_battery, bool battery_priority)
   {
+    const auto arguments = nlohmann::json::parse(goal.arguments_json);
+    const auto read_number = [&arguments](const char* key) {
+      const auto value = arguments.at(key).get<double>();
+      if (!std::isfinite(value)) throw std::invalid_argument(std::string(key) + " must be finite");
+      return value;
+    };
+    const auto x = read_number("x");
+    const auto y = read_number("y");
+    const auto yaw = arguments.contains("yaw_deg") ? std::optional{read_number("yaw_deg")} : std::nullopt;
+    command_result_.has_target_pose = true;
+    command_result_.target_x = x;
+    command_result_.target_y = y;
+    command_result_.has_target_yaw = yaw.has_value();
+    command_result_.target_yaw_deg = yaw.value_or(0.0);
     if (!paused_ || (external_ && !goal.external_motion_finished))
     {
       finish(request, "pause patrol and confirm external motion has finished", false);
@@ -285,15 +307,6 @@ private:
       finish(request, "previous Nav2 goal has not ended", false);
       return;
     }
-    const auto arguments = nlohmann::json::parse(goal.arguments_json);
-    const auto read_number = [&arguments](const char* key) {
-      const auto value = arguments.at(key).get<double>();
-      if (!std::isfinite(value)) throw std::invalid_argument(std::string(key) + " must be finite");
-      return value;
-    };
-    const auto x = read_number("x");
-    const auto y = read_number("y");
-    const auto yaw = arguments.contains("yaw_deg") ? std::optional{read_number("yaw_deg")} : std::nullopt;
     external_ = false;
     navigating_ = true;
     report_navigation(request, navigator_->start_on_demand(x, y, yaw));
@@ -333,6 +346,7 @@ private:
       return;
     }
     paused_ = external_ = false;
+    pause_context_ = turtlebot3_autonomous_patrol::msg::PatrolPauseContext{};
     finish(request, "route released to Patrol Commander", true);
   }
 
@@ -365,7 +379,21 @@ private:
     board_->set("patrol_handoff", paused_);
     BTLogger::log("PatrolCommands: " + message);
     std::lock_guard<std::mutex> lock(mutex_);
-    if (request->is_canceling()) request->canceled(result);
+    const auto goal = request->get_goal();
+    const bool canceled = request->is_canceling();
+    command_result_.command = goal->command;
+    command_result_.tool = goal->tool;
+    command_result_.stop_id = goal->stop_id;
+    command_result_.resume_mode = goal->resume_mode;
+    command_result_.message = message;
+    command_result_.finished_at = rclcpp::Clock(RCL_SYSTEM_TIME).now();
+    command_result_.outcome = canceled ? "canceled" : !success ? "aborted" :
+      goal->command == "pause" ? "external_control_granted" :
+      goal->command == "resume" ? "route_resumed" :
+      goal->command == "set_nav_goal" ? "arrived" : "task_completed";
+    board_->set("patrol_last_command", command_result_);
+    command_result_ = turtlebot3_autonomous_patrol::msg::PatrolCommandResult{};
+    if (canceled) request->canceled(result);
     else if (success) request->succeed(result);
     else request->abort(result);
     request_.reset();
@@ -418,6 +446,8 @@ private:
   bool external_{false};
   bool running_{false};
   bool navigating_{false};
+  turtlebot3_autonomous_patrol::msg::PatrolPauseContext pause_context_;
+  turtlebot3_autonomous_patrol::msg::PatrolCommandResult command_result_;
   std::size_t saved_cursor_{0};
   std::shared_ptr<Handle> request_;
   std::optional<PatrolToolCatalogue::Invocation> invocation_;

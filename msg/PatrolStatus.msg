@@ -29,3 +29,5 @@ string hold_reason
 bool route_paused
 string motion_owner
 string pending_command
+PatrolPauseContext pause_context
+PatrolCommandResult last_command

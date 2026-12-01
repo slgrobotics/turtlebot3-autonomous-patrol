@@ -23,6 +23,8 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "action/PatrolCommand.action"
   "srv/ListPatrolTools.srv"
   "msg/PatrolStatus.msg"
+  "msg/PatrolPauseContext.msg"
+  "msg/PatrolCommandResult.msg"
   DEPENDENCIES builtin_interfaces
 )
 rosidl_get_typesupport_target(patrol_typesupport ${PROJECT_NAME} rosidl_typesupport_cpp)

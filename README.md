@@ -322,6 +322,13 @@ from Seggy's four-rooms simulation:
 - `get_patrol_status` returns the latest structured snapshot and its freshness,
   including the last reported SoC, battery sample age, thresholds, and the
   commander's latched charging decision.
+  While the route is paused, `pause_context` records the command that first
+  paused it, when it paused, and the stop selected by `resume_patrol` in
+  `continue` mode. Subsequent tasks leave that context intact.
+  `last_command` records the latest accepted command to finish, with its
+  outcome, message, completion time, and relevant tool or target. Planning
+  and status queries leave it intact. The two timestamps use wall-clock
+  Unix time in ROS `sec` and `nanosec` fields.
 - `restart_patrol_at_stop` takes a stop ID and calls `/patrol/restart_at_stop`.
   It forwards action stages as MCP progress notifications when requested by
   the client. Success means Nav2 accepted the new goal. Watch status for arrival.
