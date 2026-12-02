@@ -57,66 +57,87 @@ in its own process.
 
 ## How it's put together
 
-The main design decision: **keep mission logic separate from navigation.**
+**Patrol Commander** runs the mission in its own `patrol_commander` process.
+It registers nine custom behavior-tree nodes and loads the XML set by
+`bt_xml_path`. The main loop ticks the tree at up to 10 Hz, and a background
+`MultiThreadedExecutor` processes ROS action and subscription callbacks.
 
-Nav2 has a component called `bt_navigator` that runs a behavior tree — but that tree is
-about getting to *one* goal pose, and it restarts for every new goal. A patrol mission is a
-different kind of thing: loop through rooms, check battery, react to what you see, retry
-when something fails. That's a loop that *uses* navigation as one of its steps, not a
-variation on navigating.
+**Nav2** executes navigation, docking, and undocking goals. Seggy configures
+`face_aware_nav.xml` for single-pose navigation. It delegates regular travel to
+Nav2's replanning and recovery subtree. AMCL supplies localization alongside
+the planner, controller, and costmaps.
 
-So there are two layers:
+**The optional MCP adapter** runs in a separate process over stdio or Streamable
+HTTP. It reads the commander's status, forwards control requests over ROS, and
+queries Nav2 directly for route previews. Patrol Commander owns the motion
+handoff and the charging cycle.
 
-**Mission layer** (`patrol_commander`). Owns a `BT::BehaviorTreeFactory`, registers nine custom
-behavior tree nodes, loads the XML file set by `bt_xml_path`, and ticks the tree at 10 Hz in its own process.
-A `MultiThreadedExecutor` runs on a background thread to process action and subscription
-callbacks while the main thread ticks the tree.
-
-**Navigation layer** (Nav2). `bt_navigator` offers the `/navigate_to_pose` action. The
-mission tree calls it as a client and doesn't care how it works inside.
-
-![architecture](docs/architecture.png)
-
-```
-patrol_commander (mission layer)
-    └── ticks patrol_bt.xml
-          ├── CheckBattery    → reads /battery/battery_state
-          ├── DetectObject    → reads /detections, writes pose to blackboard
-          ├── NavigateToRoom  → action client → /navigate_to_pose
-          ├── ApproachObject  → action client → /navigate_to_pose (0.5m offset)
-          ├── RecoveryRotate  → publishes /cmd_vel directly
-          ├── WaitAndRetry    → 2s pause, returns FAILURE to trigger a retry
-          ├── ChargeBattery   → docks, waits for full charge, then undocks
-          └── RunPatrolTask   → runs a configured script after arrival
-
-bt_navigator (navigation layer)
-    └── Nav2's built-in point-to-point tree
-          └── planner + controller + costmaps + AMCL
+```mermaid
+flowchart TB
+    Client["MCP client"] <-->|"stdio or Streamable HTTP"| MCP["Patrol MCP adapter"]
+    subgraph Mission["Patrol Commander process"]
+        Direction["Command handling"]
+        Tree["Mission behavior tree"]
+        Direction -->|"handoff and route control"| Tree
+    end
+    MCP -->|"patrol commands, restart, tool catalogue"| Direction
+    Direction -->|"/patrol/status"| MCP
+    subgraph Navigation["Navigation and docking"]
+        Preview["Nav2 planner server"]
+        Travel["Nav2 BT Navigator"]
+        Dock["Seggy alignment and Nav2 docking server"]
+    end
+    MCP -->|"plan only /compute_path_through_poses"| Preview
+    Tree -->|"/navigate_to_pose"| Travel
+    Direction -->|"on-demand /navigate_to_pose"| Travel
+    Tree -->|"automatic dock and undock"| Dock
+    Direction -->|"on-demand dock and undock"| Dock
+    Tree -->|"configured tasks after arrival"| Scripts["Task subprocesses"]
+    Direction -->|"on-demand tasks"| Scripts
+    Battery["Battery state"] --> Tree
+    Mission -->|"simulated recharge start and stop"| Bridge["ROS–Gazebo bridge"]
 ```
 
 ## The behavior tree
 
+Seggy's Four Rooms tree runs the battery gate before the patrol route.
+The route has six stops with the same structure. This excerpt shows the first stop.
+
 ```xml
-<!-- One room. This pattern repeats for all 4. -->
-<Fallback>
-  <!-- Drive to the room, unless something shows up -->
-  <ReactiveSequence>
-    <Inverter>
-      <DetectObject target="box" object_pose="{object_pose}"/>
-    </Inverter>
-    <NavigateToRoom x="5.0" y="0.5"/>
-  </ReactiveSequence>
-  <!-- Something showed up mid-drive → go look at it -->
-  <ApproachObject target_pose="{object_pose}"/>
-  <!-- Navigation failed and there's no object → spin and try again -->
-  <Sequence>
-    <RecoveryRotate/>
-    <WaitAndRetry/>
-  </Sequence>
-</Fallback>
+<ReactiveSequence>
+  <Fallback name="BatteryGate">
+    <CheckBattery/>
+    <ChargeBattery/>
+  </Fallback>
+  <PatrolRoute name="Patrol" stops="southwest_room">
+    <ForceSuccess>
+      <RetryUntilSuccessful num_attempts="2">
+        <Fallback>
+          <Sequence>
+            <ReactiveSequence>
+              <Inverter>
+                <DetectObject target="box" object_pose="{object_pose}"/>
+              </Inverter>
+              <NavigateToRoom x="0.6471121311187744" y="2.7072768211364746"
+                              label="Stop 1 (southwest room)"/>
+            </ReactiveSequence>
+            <ForceSuccess>
+              <RunPatrolTask stop="southwest_room"/>
+            </ForceSuccess>
+          </Sequence>
+          <ApproachObject target_pose="{object_pose}"/>
+          <Sequence>
+            <RecoveryRotate/>
+            <WaitAndRetry/>
+          </Sequence>
+        </Fallback>
+      </RetryUntilSuccessful>
+    </ForceSuccess>
+  </PatrolRoute>
+</ReactiveSequence>
 ```
 
-**Tip:** See a behavior tree generated by ChatGPT Codex: [seggy_four_rooms_patrol_bt.xml](https://github.com/slgrobotics/articubot_one/blob/lyrical/robots/seggy/behavior_trees/seggy_four_rooms_patrol_bt.xml)
+See the [complete Four Rooms behavior tree](https://github.com/slgrobotics/articubot_one/blob/lyrical/robots/seggy/behavior_trees/seggy_four_rooms_patrol_bt.xml).
 
 **Interrupting a drive when an object appears.** This is the trick worth understanding.
 `DetectObject` sits inside an `Inverter`, inside a `ReactiveSequence`. A `ReactiveSequence`
@@ -135,11 +156,12 @@ would only notice objects between goals.
 
 **Battery.** The outer `ReactiveSequence` re-checks `CheckBattery` on every tick too. Below
 the configured low threshold, patrol pauses and `ChargeBattery` starts a charging cycle.
+The MCP tool `dock_and_charge` can also start a charge cycle at a selected dock.
 
 **Recovery.** If `NavigateToRoom` fails — blocked path, or the robot has lost track of where
 it is — `RecoveryRotate` spins a full circle so the lidar sees the room from all angles and
 localization can re-lock. `WaitAndRetry` then waits 2 seconds and returns FAILURE, which
-lets `RetryUntilSuccessful` retry the same stop once. After two failed attempts the route continues at the next stop. Only the battery gate can start docking.
+lets `RetryUntilSuccessful` retry the same stop once. After two failed attempts the route continues at the next stop.
 
 ## The custom nodes
 
@@ -153,6 +175,7 @@ lets `RetryUntilSuccessful` retry the same stop once. After two failed attempts 
 | `WaitAndRetry` | StatefulActionNode | Waits 2 s, returns FAILURE to trigger the retry |
 | `ChargeBattery` | StatefulActionNode | Selects a dock from `patrol_docks_file`, calls `/dock_robot`, waits for full charge, then calls `/undock_robot`. |
 | `RunPatrolTask` | StatefulActionNode | Runs a stop's configured executable, forwards its JSON logs, and monitors its exit status. |
+| `PatrolRoute` | ControlNode | Advances through named stops and handles requests to restart at a specific stop. |
 
 All of them publish to `/bt_log`, so you can watch the tree think in real time. Useful for
 demos, and it's also how I caught the bug described below.
