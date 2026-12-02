@@ -305,6 +305,8 @@ from Seggy's four-rooms simulation:
 | `get_patrol_status` | Read the current patrol and battery status. |
 | `pause_patrol` | Pause and wait for Patrol Commander to grant external motion control. |
 | `plan_nav_route` | Check whether Nav2 can plan a path from the current pose without moving. |
+| `list_charging_docks` | List configured charging docks and their staging poses. |
+| `dock_and_charge` | Charge at a selected dock, then resume patrol or stay docked. |
 | `set_nav_goal` | Navigate to a map pose while patrol is paused. Success means arrival. |
 | `resume_patrol` | Hand control back to Patrol Commander. Use `at_stop` to select a specific waypoint. |
 | `restart_patrol_at_stop` | Interrupt the running patrol and redirect it. Success means Nav2 accepted. |
@@ -347,6 +349,19 @@ from Seggy's four-rooms simulation:
   base is free of external commands. Patrol Commander runs travel preparation
   and owns the Nav2 goal. Low battery can interrupt the move. The route stays
   paused until a `resume_patrol` call.
+
+- `list_charging_docks` returns the configured dock IDs, map staging poses,
+  retry limits, and default charge target.
+- `dock_and_charge` requires a `dock_id`. It pauses the route when it takes
+  control and uses that dock's configured retries. Set `target_percent` to
+  override the configured target or `timeout_s` to override the 30-minute
+  command timeout. Set `external_motion_finished: true` if an earlier
+  pause granted external control and that motion has ended.
+- With `after_charge: resume_patrol` (the default), the commander undocks
+  and resumes from the saved stop. With `after_charge: stay_docked`, it
+  waits at the dock after reaching the target. Call `resume_patrol` to
+  undock and release the route. A failed request reports the selected dock's
+  failure. Automatic battery-driven docking can still choose another dock.
 
 The MCP server also exposes `list_patrol_stops`, `pause_patrol`, and
 `resume_patrol`. Wait for `external_control_granted` before using a separate

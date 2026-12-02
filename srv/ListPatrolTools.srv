@@ -2,3 +2,4 @@
 string catalogue_yaml
 string diagnostic
 string[] stop_ids
+string docks_json

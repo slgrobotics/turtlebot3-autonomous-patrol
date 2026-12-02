@@ -64,7 +64,7 @@ def describe_last_command(command):
         'message': command['message'],
         'finished_at': command['finished_at'],
     }
-    for key in ('tool', 'stop_id', 'resume_mode'):
+    for key in ('tool', 'stop_id', 'resume_mode', 'dock_id'):
         if command[key]:
             result[key] = command[key]
     if command['has_target_pose']:
@@ -188,6 +188,18 @@ BUILT_INS = (
                inputSchema=input_schema({**NAV_POSE, 'timeout_s': {**TIMEOUT, 'default': 10}},
                                         ['x', 'y']),
                annotations=types.ToolAnnotations(readOnlyHint=True)),
+    types.Tool(name='list_charging_docks',
+               description='List configured charging docks and their staging poses.',
+               inputSchema=input_schema(), annotations=types.ToolAnnotations(readOnlyHint=True)),
+    types.Tool(name='dock_and_charge',
+               description='Charge at a selected dock, then resume patrol or stay docked.',
+               inputSchema=input_schema({
+                   'dock_id': {'type': 'string', 'minLength': 1},
+                   'target_percent': {'type': 'number', 'exclusiveMinimum': 0, 'maximum': 100},
+                   'after_charge': {'enum': ['resume_patrol', 'stay_docked'], 'default': 'resume_patrol'},
+                   'timeout_s': {'type': 'number', 'minimum': 1, 'maximum': 14400, 'default': 1800},
+                   'external_motion_finished': EXTERNAL_FINISHED,
+               }, ['dock_id'])),
     types.Tool(name='set_nav_goal',
                description='Navigate to a map pose while patrol is paused. Success means arrival.',
                inputSchema=input_schema({**NAV_POSE, 'timeout_s': TIMEOUT,
@@ -215,12 +227,12 @@ async def read_catalogue(bridge):
             response = await wait_ros(bridge.catalogue.call_async(ListPatrolTools.Request()))
     except TimeoutError:
         bridge.tools = {}
-        return [], 'Patrol catalogue service unavailable'
+        return [], 'Patrol catalogue service unavailable', {}
     entries = (yaml.safe_load(response.catalogue_yaml) or {}).get('mcp', [])
     reserved = {tool.name for tool in BUILT_INS}
     bridge.tools = {entry['tool']: entry for entry in entries
                     if entry['tool'] not in reserved}
-    return list(response.stop_ids), response.diagnostic
+    return list(response.stop_ids), response.diagnostic, json.loads(response.docks_json or "{}")
 
 
 def exposed_tool(entry):
@@ -400,7 +412,7 @@ def make_server(bridge):
         if name == 'get_patrol_status':
             return bridge.get_status()
         if name == 'list_patrol_stops':
-            stops, diagnostic = await read_catalogue(bridge)
+            stops, diagnostic, _ = await read_catalogue(bridge)
             return {'stop_ids': stops, 'diagnostic': diagnostic}
         if name == 'restart_patrol_at_stop':
             stop = arguments['stop_id'].strip()
@@ -415,6 +427,20 @@ def make_server(bridge):
                                      arguments.get('timeout_s', 300), 'external_control_granted')
         if name == 'plan_nav_route':
             return await plan_nav_route(bridge, arguments)
+        if name == 'list_charging_docks':
+            _, diagnostic, docks = await read_catalogue(bridge)
+            return {'docks': [], **docks, 'diagnostic': '' if docks else diagnostic}
+        if name == 'dock_and_charge':
+            options = dict(arguments)
+            external_finished = options.pop('external_motion_finished', False)
+            timeout = options.setdefault('timeout_s', 1800)
+            after = options.get('after_charge', 'resume_patrol')
+            goal = PatrolCommand.Goal(
+                command='dock_and_charge', arguments_json=json.dumps(options, allow_nan=False),
+                external_motion_finished=external_finished)
+            success = 'staying_docked' if after == 'stay_docked' else 'charged_and_resumed'
+            result = await call_action(bridge.command, goal, ctx, timeout + 10, success)
+            return dict(result, dock_id=options['dock_id'])
         if name == 'set_nav_goal':
             goal = PatrolCommand.Goal(
                 command='set_nav_goal', arguments_json=json.dumps(nav_arguments(arguments)),

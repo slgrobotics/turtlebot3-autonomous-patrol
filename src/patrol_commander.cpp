@@ -172,7 +172,8 @@ int main(int argc, char** argv)
   const auto navigation = PatrolNavigation::get(blackboard);
   const auto status_pub = node->create_publisher<Status>(
     "/patrol/status", rclcpp::QoS(1).reliable().transient_local());
-  PatrolCommands commands(node, blackboard, routes.size() == 1 ? routes.front() : nullptr);
+  PatrolCommands commands(node, blackboard, routes.size() == 1 ? routes.front() : nullptr,
+                          chargers.size() == 1 ? chargers.front() : nullptr);
   std::thread spin_thread([&executor]() { executor.spin(); });
   using Clock = std::chrono::steady_clock;
   auto next_status = Clock::now();

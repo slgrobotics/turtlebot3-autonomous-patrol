@@ -12,3 +12,4 @@ float64 target_x
 float64 target_y
 bool has_target_yaw
 float64 target_yaw_deg
+string dock_id

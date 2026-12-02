@@ -27,6 +27,8 @@
 #include <std_msgs/msg/bool.hpp>
 #include <yaml-cpp/yaml.h>
 #include "turtlebot3_autonomous_patrol/bt_logger.hpp"
+#include <nlohmann/json.hpp>
+#include <optional>
 #include "turtlebot3_autonomous_patrol/motion_preparation.hpp"
 #include "turtlebot3_autonomous_patrol/patrol_navigation.hpp"
 
@@ -111,8 +113,80 @@ public:
 
   static BT::PortsList providedPorts() { return {}; }
 
+  nlohmann::json charging_docks() const
+  {
+    auto docks = nlohmann::json::array();
+    for (const auto& dock : candidates_)
+    {
+      const auto& pose = dock.staging_pose;
+      nlohmann::json staging;
+      if (staging_configured_)
+      {
+        staging = {{"frame_id", pose.header.frame_id}, {"x", pose.pose.position.x},
+                   {"y", pose.pose.position.y}, {"yaw_deg",
+          2 * std::atan2(pose.pose.orientation.z, pose.pose.orientation.w) * 180 / std::acos(-1.0)}};
+      }
+      docks.push_back({{"dock_id", dock.id}, {"max_dock_retries", dock.max_retries},
+                       {"staging_pose", staging}});
+    }
+    return docks;
+  }
+
+  bool has_dock(const std::string& id) const
+  {
+    return std::any_of(candidates_.begin(), candidates_.end(),
+                       [&id](const Candidate& dock) { return dock.id == id; });
+  }
+
+  float default_target_percent() const { return full_threshold_ * 100.0f; }
+  const std::string& failure_reason() const { return hold_reason_; }
+  bool manually_docked() const { return manually_docked_; }
+
+  BT::NodeStatus start_manual(const std::string& id, double target_percent, bool stay_docked)
+  {
+    const auto found = std::find_if(candidates_.begin(), candidates_.end(),
+      [&id](const Candidate& dock) { return dock.id == id; });
+    if (found == candidates_.end()) return BT::NodeStatus::FAILURE;
+    manual_ = true;
+    stay_docked_ = stay_docked;
+    manual_threshold_ = static_cast<float>(target_percent / 100.0);
+    hold_reason_.clear();
+    failure_after_recharge_stop_.clear();
+    order_ = {{0.0, static_cast<std::size_t>(found - candidates_.begin())}};
+    candidate_index_ = 0;
+    return select_candidate();
+  }
+
+  void start_manual_undock()
+  {
+    manual_ = true;
+    stay_docked_ = false;
+    hold_reason_.clear();
+    failure_after_recharge_stop_.clear();
+    if (recharge_stop_) begin_recharge_stop();
+    else prepare_to_undock();
+  }
+
+  void cancel_manual()
+  {
+    preparation_.halt();
+    request_stop(dock_client_, dock_);
+    request_stop(navigate_client_, pre_stage_);
+    request_stop(undock_client_, undock_);
+    stop_recharge();
+  }
+
+  bool manual_cleanup_pending()
+  {
+    const bool dock_pending = cleanup_request(dock_, manually_docked_, true);
+    const bool pre_stage_pending = cleanup_request(pre_stage_, manually_docked_, std::nullopt);
+    const bool undock_pending = cleanup_request(undock_, manually_docked_, false);
+    return dock_pending || pre_stage_pending || undock_pending;
+  }
+
   BT::NodeStatus onStart() override
   {
+    manual_ = stay_docked_ = false;
     if (candidates_.empty())
     {
       return hold("set patrol_docks_file to enable docking");
@@ -260,12 +334,14 @@ private:
     const auto frame = catalogue["expected_frame"].as<std::string>("map");
     double staging_offset = 0.0;
     double staging_yaw_offset = 0.0;
-    if (strategy_ == Strategy::Closest)
+    const auto docking_params_file = config["docking_params_file"].as<std::string>("");
+    if (!docking_params_file.empty() || strategy_ == Strategy::Closest)
     {
-      const auto settings = YAML::LoadFile(config["docking_params_file"].as<std::string>())
+      const auto settings = YAML::LoadFile(docking_params_file)
         ["docking_server"]["ros__parameters"]["lidar_dock"];
       staging_offset = settings["staging_x_offset"].as<double>();
       staging_yaw_offset = settings["staging_yaw_offset"].as<double>();
+      staging_configured_ = true;
     }
 
     const auto entries = config["dock_candidates"];
@@ -349,6 +425,7 @@ private:
   BT::NodeStatus next_candidate(const std::string& reason)
   {
     BTLogger::log("ChargeBattery: " + candidate().id + ": " + reason);
+    if (manual_) return hold(reason);
     if (++candidate_index_ == order_.size())
     {
       return hold("all eligible dock candidates exhausted");
@@ -447,10 +524,10 @@ private:
     options.goal_response_callback = [state, weak_client](auto handle) {
       {
         std::lock_guard<std::mutex> lock(state->mutex);
+        state->rejected = !handle;
         if (!state->canceled)
         {
           state->handle = handle;
-          state->rejected = !handle;
           return;
         }
       }
@@ -516,6 +593,39 @@ private:
     }
   }
 
+  template<class Action>
+  static void request_stop(const std::shared_ptr<rclcpp_action::Client<Action>>& client,
+                           const std::shared_ptr<Request<Action>>& request)
+  {
+    if (!request) return;
+    typename Request<Action>::Handle::SharedPtr handle;
+    {
+      std::lock_guard<std::mutex> lock(request->mutex);
+      request->canceled = true;
+      handle = request->handle;
+    }
+    if (handle) cancel_goal(client, handle);
+  }
+
+  template<class Action>
+  static bool cleanup_request(std::shared_ptr<Request<Action>>& request, bool& docked,
+                              std::optional<bool> docked_on_success)
+  {
+    if (!request) return false;
+    {
+      std::lock_guard<std::mutex> lock(request->mutex);
+      if (!request->canceled) return false;
+      if (!request->finished && !request->rejected) return true;
+      if (docked_on_success && request->finished &&
+          request->result.code == rclcpp_action::ResultCode::SUCCEEDED)
+      {
+        docked = *docked_on_success;
+      }
+    }
+    request.reset();
+    return false;
+  }
+
   template<class Result>
   static bool succeeded(const Result& result)
   {
@@ -535,6 +645,13 @@ private:
 
   BT::NodeStatus hold(const std::string& reason)
   {
+    if (manual_)
+    {
+      hold_reason_ = reason;
+      cancel_manual();
+      BTLogger::log("ChargeBattery: on-demand charge failed — " + reason);
+      return BT::NodeStatus::FAILURE;
+    }
     preparation_.halt();
     cancel(plan_client_, plan_);
     cancel(dock_client_, dock_);
@@ -745,6 +862,7 @@ private:
     if (finished)
     {
       dock_.reset();
+      if (manual_) manually_docked_ = true;
       start_recharge();
       phase_ = Phase::Charge;
       charge_started_ = Clock::now();
@@ -783,7 +901,7 @@ private:
       const bool valid = std::isfinite(battery.percentage) &&
                          battery.percentage >= 0 && battery.percentage <= 1;
       if (battery.power_supply_status == Battery::POWER_SUPPLY_STATUS_FULL ||
-          (valid && battery.percentage >= full_threshold_))
+          (valid && battery.percentage >= (manual_ ? manual_threshold_ : full_threshold_)))
       {
         if (recharge_stop_)
         {
@@ -792,7 +910,7 @@ private:
         }
         else
         {
-          prepare_to_undock();
+          return after_charge_target();
         }
         return BT::NodeStatus::RUNNING;
       }
@@ -807,6 +925,13 @@ private:
     {
       return hold("battery did not reach the charge target before timeout");
     }
+    return BT::NodeStatus::RUNNING;
+  }
+
+  BT::NodeStatus after_charge_target()
+  {
+    if (manual_ && stay_docked_) return BT::NodeStatus::SUCCESS;
+    prepare_to_undock();
     return BT::NodeStatus::RUNNING;
   }
 
@@ -846,7 +971,7 @@ private:
       {
         return retry_or_advance(failure);
       }
-      prepare_to_undock();
+      return after_charge_target();
     }
     else if (Clock::now() >= deadline_)
     {
@@ -899,6 +1024,7 @@ private:
     if (finished)
     {
       undock_.reset();
+      if (manual_) manually_docked_ = false;
       BTLogger::log("ChargeBattery: undocked, resuming patrol");
       return BT::NodeStatus::SUCCESS;
     }
@@ -936,6 +1062,7 @@ private:
   std::string hold_reason_;
   Strategy strategy_{Strategy::Priority};
   bool simulate_recharge_{false};
+  bool staging_configured_{false};
   std::vector<Candidate> candidates_;
   std::vector<std::pair<double, std::size_t>> order_;
   std::size_t candidate_index_{0};
@@ -946,6 +1073,10 @@ private:
   std::chrono::seconds rejection_delay_{2};
   std::string failure_after_recharge_stop_;
   float full_threshold_;
+  float manual_threshold_{1.0f};
+  bool manual_{false};
+  bool stay_docked_{false};
+  bool manually_docked_{false};
   Phase phase_{Phase::Hold};
   Clock::time_point deadline_{};
   Clock::time_point charge_started_{};
