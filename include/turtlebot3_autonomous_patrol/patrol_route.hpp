@@ -229,7 +229,8 @@ public:
   void halt() override
   {
     BT::ControlNode::halt();
-    index_ = 0;
+    // The battery gate halts the active child. Re-enter the same stop afterward.
+    // Completing the route and explicit redirects update the cursor separately.
     departure_started_ = false;
     active_stop_.clear();
   }

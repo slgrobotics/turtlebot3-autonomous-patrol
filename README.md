@@ -425,7 +425,9 @@ When the battery falls below `low_battery_threshold`, the battery branch pauses
 patrol and `ChargeBattery` sends a Nav2 `/dock_robot` goal by dock ID. After
 docking, it waits for a fresh battery reading at or above
 `full_battery_threshold`, or for `BatteryState` to report `FULL`. Patrol resumes
-after `/undock_robot` succeeds. Both thresholds are fractions from 0 to 1.
+after `/undock_robot` succeeds. The route restarts the interrupted stop,
+including navigation and any configured stop tasks. Both thresholds are
+fractions from 0 to 1.
 
 > **Note:**
 > - Seggy uses the [dock_detector](https://github.com/slgrobotics/dock_detector) package. Patrol Commander reads its docking catalogue.
