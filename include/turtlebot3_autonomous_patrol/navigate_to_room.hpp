@@ -1,5 +1,5 @@
 // navigate_to_room.hpp — BT action node that drives the robot to a map coordinate
-// takes x/y input ports, builds a PoseStamped, sends it to Nav2's /navigate_to_pose
+// sends map XY and optional yaw to Nav2, with optional GPS coordinates for logs
 // uses the two-phase async pattern:
 //   phase 1: async_send_goal → poll goal_future_ in onRunning()
 //   phase 2: async_get_result → poll result_future_ in onRunning()
@@ -75,6 +75,9 @@ public:
     return {
       BT::InputPort<double>("x", "X coordinate in map frame"),
       BT::InputPort<double>("y", "Y coordinate in map frame"),
+      BT::InputPort<double>("yaw", "Heading in map-frame radians from +X"),
+      BT::InputPort<double>("latitude", "Recorded GPS latitude in decimal degrees"),
+      BT::InputPort<double>("longitude", "Recorded GPS longitude in decimal degrees"),
       BT::InputPort<std::string>("label", "patrol stop", "Name used in navigation logs")
     };
   }
@@ -90,6 +93,14 @@ public:
     {
       throw BT::RuntimeError("missing required input [x] or [y]");
     }
+    goal_yaw_ = optional_coordinate("yaw");
+    latitude_ = optional_coordinate("latitude");
+    longitude_ = optional_coordinate("longitude");
+    if (latitude_.has_value() != longitude_.has_value() ||
+      (latitude_ && (std::abs(*latitude_) > 90.0 || std::abs(*longitude_) > 180.0)))
+    {
+      throw BT::RuntimeError("latitude and longitude must be supplied together and within range");
+    }
     preparing_ = true;
     return onRunning();
   }
@@ -99,7 +110,9 @@ public:
     on_demand_ = true;
     goal_x_ = x;
     goal_y_ = y;
-    yaw_deg_ = yaw_deg;
+    goal_yaw_ = yaw_deg ? std::optional<double>(*yaw_deg * std::acos(-1.0) / 180.0) : std::nullopt;
+    latitude_.reset();
+    longitude_.reset();
     label_ = "on-demand goal";
     preparing_ = true;
     return onRunning();
@@ -116,6 +129,20 @@ public:
   }
 
 private:
+  std::optional<double> optional_coordinate(const char* port) const
+  {
+    if (config().input_ports.count(port) == 0)
+    {
+      return std::nullopt;
+    }
+    const auto value = getInput<double>(port);
+    if (!value || !std::isfinite(value.value()))
+    {
+      throw BT::RuntimeError("expected a finite number for [", port, "]");
+    }
+    return value.value();
+  }
+
   BT::NodeStatus start_motion()
   {
     auto goal_msg = NavigateToPose::Goal();
@@ -124,27 +151,23 @@ private:
     goal_msg.pose.pose.position.y = goal_y_;
     goal_msg.pose.pose.orientation.w = 1.0;  // identity quaternion
 
-    if (on_demand_)
+    if (goal_yaw_)
     {
-      if (yaw_deg_)
+      goal_msg.pose.pose.orientation.z = std::sin(*goal_yaw_ / 2.0);
+      goal_msg.pose.pose.orientation.w = std::cos(*goal_yaw_ / 2.0);
+    }
+    else if (on_demand_)
+    {
+      try
       {
-        const auto half_yaw = *yaw_deg_ * std::acos(-1.0) / 360.0;
-        goal_msg.pose.pose.orientation.z = std::sin(half_yaw);
-        goal_msg.pose.pose.orientation.w = std::cos(half_yaw);
+        goal_msg.pose.pose.orientation =
+          transforms_->buffer.lookupTransform("map", "base_footprint", tf2::TimePointZero)
+          .transform.rotation;
       }
-      else
+      catch (const tf2::TransformException&)
       {
-        try
-        {
-          goal_msg.pose.pose.orientation =
-            transforms_->buffer.lookupTransform("map", "base_footprint", tf2::TimePointZero)
-            .transform.rotation;
-        }
-        catch (const tf2::TransformException&)
-        {
-          BTLogger::log("NavigateToRoom: FAILURE — current map heading unavailable");
-          return BT::NodeStatus::FAILURE;
-        }
+        BTLogger::log("NavigateToRoom: FAILURE — current map heading unavailable");
+        return BT::NodeStatus::FAILURE;
       }
     }
 
@@ -277,6 +300,15 @@ private:
     message << std::fixed << std::setprecision(3)
             << label_
             << " | goal map=(" << goal_x_ << ", " << goal_y_ << ") m";
+    if (goal_yaw_)
+    {
+      message << ", yaw=" << *goal_yaw_ << " rad";
+    }
+    if (latitude_ && longitude_)
+    {
+      message << std::setprecision(7) << " | recorded GPS=("
+              << *latitude_ << ", " << *longitude_ << ") deg";
+    }
   }
 
   void append_map_pose(std::ostream& message, const char* pose_label, bool arrival) const
@@ -344,7 +376,9 @@ private:
   MotionPreparation preparation_;
   bool preparing_{false};
   bool on_demand_{false};
-  std::optional<double> yaw_deg_;
+  std::optional<double> goal_yaw_;
+  std::optional<double> latitude_;
+  std::optional<double> longitude_;
   rclcpp::Node::SharedPtr node_;
   rclcpp_action::Client<NavigateToPose>::SharedPtr action_client_;
   std::shared_future<GoalHandle::SharedPtr> goal_future_;
