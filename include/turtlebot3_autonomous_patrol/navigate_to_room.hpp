@@ -1,5 +1,5 @@
 // navigate_to_room.hpp — BT action node that drives the robot to a map coordinate
-// sends map XY and optional yaw to Nav2, with optional GPS coordinates for logs
+// sends map XY and optional yaw to Nav2, using saved XY or coordinates resolved from GPS
 // uses the two-phase async pattern:
 //   phase 1: async_send_goal → poll goal_future_ in onRunning()
 //   phase 2: async_get_result → poll result_future_ in onRunning()
@@ -21,6 +21,7 @@
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_action/rclcpp_action.hpp>
 #include <nav2_msgs/action/navigate_to_pose.hpp>
+#include <robot_localization/srv/from_ll.hpp>
 #include <geometry_msgs/msg/pose_stamped.hpp>
 #include <tf2/buffer_core.hpp>
 #include <tf2/utils.hpp>
@@ -43,6 +44,7 @@ class NavigateToRoom : public BT::StatefulActionNode
 
 public:
   using NavigateToPose = nav2_msgs::action::NavigateToPose;
+  using FromLL = robot_localization::srv::FromLL;
   using GoalHandle = rclcpp_action::ClientGoalHandle<NavigateToPose>;
 
 private:
@@ -78,28 +80,90 @@ public:
       BT::InputPort<double>("yaw", "Heading in map-frame radians from +X"),
       BT::InputPort<double>("latitude", "Recorded GPS latitude in decimal degrees"),
       BT::InputPort<double>("longitude", "Recorded GPS longitude in decimal degrees"),
-      BT::InputPort<std::string>("label", "patrol stop", "Name used in navigation logs")
+      BT::InputPort<std::string>("label", "Name used in navigation logs and RViz")
     };
   }
 
-  // first tick: read coordinates, build goal, send to Nav2
+  std::string stop_label() const
+  {
+    const auto label = getInput<std::string>("label");
+    return label ? label.value() : std::string{};
+  }
+
+  geometry_msgs::msg::Point resolve_stop()
+  {
+    bool gps_mode = false;
+    node_->get_parameter("ignore_local_xy", gps_mode);
+    const auto latitude = optional_coordinate("latitude");
+    const auto longitude = optional_coordinate("longitude");
+    if (latitude.has_value() != longitude.has_value() ||
+      (latitude && (std::abs(*latitude) > 90.0 || std::abs(*longitude) > 180.0)))
+    {
+      throw BT::RuntimeError("latitude and longitude must be supplied together and within range");
+    }
+
+    if (!gps_mode)
+    {
+      geometry_msgs::msg::Point point;
+      if (!getInput<double>("x", point.x) || !getInput<double>("y", point.y))
+      {
+        throw BT::RuntimeError("missing required input [x] or [y]");
+      }
+      return point;
+    }
+    if (!latitude)
+    {
+      throw BT::RuntimeError("ignore_local_xy requires latitude and longitude");
+    }
+    if (!from_ll_)
+    {
+      from_ll_ = node_->create_client<FromLL>("/fromLL");
+    }
+    if (!from_ll_->service_is_ready())
+    {
+      throw BT::RuntimeError("/fromLL service unavailable");
+    }
+
+    auto request = std::make_shared<FromLL::Request>();
+    request->ll_point.latitude = *latitude;
+    request->ll_point.longitude = *longitude;
+    // The ROS executor spins separately from the patrol tree.
+    auto result = from_ll_->async_send_request(request);
+    if (result.wait_for(std::chrono::milliseconds(500)) != std::future_status::ready)
+    {
+      from_ll_->remove_pending_request(result);
+      throw BT::RuntimeError("/fromLL did not resolve the stop within 500 ms");
+    }
+    const auto point = result.get()->map_point;
+    if (!std::isfinite(point.x) || !std::isfinite(point.y))
+    {
+      throw BT::RuntimeError("/fromLL returned invalid map coordinates");
+    }
+    return point;
+  }
+
   BT::NodeStatus onStart() override
   {
     on_demand_ = false;
-    const auto label = getInput<std::string>("label");
-    label_ = label && !label.value().empty() ? label.value() : "patrol stop";
-    config().blackboard->set("patrol_active_stop_label", label_);
-    if (!getInput<double>("x", goal_x_) || !getInput<double>("y", goal_y_))
+    label_ = stop_label();
+    if (label_.empty())
     {
-      throw BT::RuntimeError("missing required input [x] or [y]");
+      label_ = "patrol stop";
     }
-    goal_yaw_ = optional_coordinate("yaw");
-    latitude_ = optional_coordinate("latitude");
-    longitude_ = optional_coordinate("longitude");
-    if (latitude_.has_value() != longitude_.has_value() ||
-      (latitude_ && (std::abs(*latitude_) > 90.0 || std::abs(*longitude_) > 180.0)))
+    config().blackboard->set("patrol_active_stop_label", label_);
+    try
     {
-      throw BT::RuntimeError("latitude and longitude must be supplied together and within range");
+      const auto point = resolve_stop();
+      goal_x_ = point.x;
+      goal_y_ = point.y;
+      goal_yaw_ = optional_coordinate("yaw");
+      latitude_ = optional_coordinate("latitude");
+      longitude_ = optional_coordinate("longitude");
+    }
+    catch (const std::exception& error)
+    {
+      BTLogger::log("NavigateToRoom: " + label_ + ": " + error.what());
+      return BT::NodeStatus::FAILURE;
     }
     preparing_ = true;
     return onRunning();
@@ -380,6 +444,7 @@ private:
   std::optional<double> latitude_;
   std::optional<double> longitude_;
   rclcpp::Node::SharedPtr node_;
+  rclcpp::Client<FromLL>::SharedPtr from_ll_;
   rclcpp_action::Client<NavigateToPose>::SharedPtr action_client_;
   std::shared_future<GoalHandle::SharedPtr> goal_future_;
   GoalHandle::SharedPtr goal_handle_;

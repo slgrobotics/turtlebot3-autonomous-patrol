@@ -9,6 +9,7 @@ Back to [Main Project Home](https://github.com/slgrobotics/articubot_one/wiki)
 > - All credit and copyright belong to the original [author](https://github.com/OmarAds2002).
 > - The following features were added:
 >   - Robust, continuous patrolling with recovery, tracing and feedback
+>   - [Outdoor patrol with GPS waypoints](#outdoor-patrol-with-gps-waypoints)
 >   - Recharging at designated docks (under Nav2 *docking* control)
 >   - Executing scripts at stops (e.g., voice announcements, rotations)
 >   - Safe operation of implements (e.g., robotic arms), when available
@@ -25,6 +26,7 @@ Back to [Main Project Home](https://github.com/slgrobotics/articubot_one/wiki)
 - [The behavior tree](#the-behavior-tree)
 - [The custom nodes](#the-custom-nodes)
   - [Restart patrol at a named stop](#restart-patrol-at-a-named-stop)
+- [Outdoor patrol with GPS waypoints](#outdoor-patrol-with-gps-waypoints)
 - [Patrol status and MCP](#patrol-status-and-mcp)
   - [Streamable HTTP](#streamable-http) 
   - [MCP tools](#mcp-tools)
@@ -169,7 +171,7 @@ lets `RetryUntilSuccessful` retry the same stop once. After two failed attempts 
 |---|---|---|
 | `CheckBattery` | ConditionNode | Reads `sensor_msgs/msg/BatteryState` on `/battery/battery_state` and holds patrol after a reading below `low_battery_threshold` (default 0.20) until `full_battery_threshold` (default 1.0) or `FULL` status. |
 | `DetectObject` | ConditionNode | Reads `/detections`, writes the pose to the blackboard |
-| `NavigateToRoom` | StatefulActionNode | Two-phase async action client → Nav2 `/navigate_to_pose` |
+| `NavigateToRoom` | StatefulActionNode | Sends a saved map position or a GPS waypoint converted to map XY to Nav2 `/navigate_to_pose`. |
 | `ApproachObject` | StatefulActionNode | Same pattern, reads a PoseStamped port, stops 0.5 m short |
 | `RecoveryRotate` | StatefulActionNode | Publishes `cmd_vel` for 6.28 s (a full turn at 1 rad/s) |
 | `WaitAndRetry` | StatefulActionNode | Waits 2 s, returns FAILURE to trigger the retry |
@@ -198,6 +200,57 @@ goal to reach a terminal state, and starts the requested stop. It reports
 success when Nav2 accepts the new goal. Each request uses a configured ID,
 and new requests are rejected while one is pending. The client can cancel a
 queued request before the handoff starts.
+
+## Outdoor patrol with GPS waypoints
+
+Patrol Commander can store outdoor stops as latitude and longitude and resolve
+them into the robot's current `map` frame. The robot's localization stack must
+provide a working `/fromLL` service (`robot_localization/srv/FromLL`) whose output
+uses the same map frame as Nav2. Nav2 uses its own costmaps to plan and avoid
+obstacles.
+
+Enable GPS waypoint mode in the Patrol Commander startup parameters.
+
+```yaml
+patrol_commander:
+  ros__parameters:
+    ignore_local_xy: true
+```
+
+In this mode, each `NavigateToRoom` patrol stop requires `latitude` and
+`longitude` in decimal degrees. Stored `x` and `y` are ignored and may be
+omitted. For example, this is the first waypoint from Dragger's simulated patrol.
+
+```xml
+<NavigateToRoom label="Stop 1" latitude="33.1998772955"
+                longitude="-86.2997815670" yaw="1.470520"/>
+```
+
+Patrol Commander calls `/fromLL` when it starts or retries a stop. It uses the
+resulting XY for that Nav2 goal. If the GPS inputs are invalid or conversion
+fails, the commander logs which stop failed and sends no goal for that attempt.
+The default setting, `ignore_local_xy: false`, uses the saved map-frame `x` and
+`y`. Stop yaw is expressed in map-frame radians in either mode. Explicit
+map-frame navigation goals and docking poses use their own coordinates.
+
+### View the route in RViz
+
+Patrol Commander publishes labeled stop markers in both modes. In RViz, set
+the fixed frame to `map` and add a **MarkerArray** display for
+`/patrol/stop_markers` with **Reliable** reliability and **Transient Local**
+durability. The commander resolves each stop using the same logic as navigation
+and waits five seconds after completing each marker sweep before starting the
+next one. A marker refresh does not update a Nav2 goal already in progress.
+
+### Dragger SIM example
+
+Dragger's Test Patrol World profile enables GPS waypoint mode for four stops.
+Map Server provides a 150 × 150 m empty raster for global planning, the GPS/EKF
+stack provides localization, and Nav2 updates its costmaps from live LiDAR.
+The same latitude and longitude can resolve to different map XY after
+localization restarts with a different datum or map alignment. Inspect the
+markers after a restart to see where the route resolves in the new session.
+[Dragger SIM build and launch instructions](https://github.com/slgrobotics/articubot_one/blob/lyrical/robots/dragger/README.md#gps-patrol-with-an-empty-map)
 
 ## Patrol status and MCP
 
@@ -711,8 +764,9 @@ ROS 2 Lyrical · Gazebo Jetty · Nav2 · BT.CPP v4 · slam_toolbox · C++17
   robot and publishing, but nothing consumes it. Swapping in a real detector is the obvious
   next step.
 - **The standalone demo uses a mock battery publisher.** Seggy provides its normalized battery state on the same topic.
-- **Room coordinates are hardcoded to the saved map.** Re-map the world and you have to
-  update them in `patrol_bt.xml`.
+- **The standalone demo's room coordinates are tied to its saved map.** When you
+  remap that world, update them in `patrol_bt.xml`. GPS waypoint mode resolves
+  outdoor stops against the current map frame.
 - **Simulation results.** The Seggy overnight run recorded 270 waypoint arrivals and 48
   completed charging cycles. Five cycles completed at the trapezoid bay, and 19 switched
   from that bay to the V-bay. See the Patrol README linked above for the run details.

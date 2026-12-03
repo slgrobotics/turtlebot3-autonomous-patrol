@@ -23,6 +23,8 @@
   <depend>sensor_msgs</depend>
   <depend>nav2_msgs</depend>
   <depend>geometry_msgs</depend>
+  <depend>robot_localization</depend>
+  <depend>visualization_msgs</depend>
   <depend>tf2</depend>
   <depend>tf2_ros</depend>
   <depend>ament_index_cpp</depend>

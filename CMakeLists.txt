@@ -9,6 +9,8 @@ find_package(std_msgs REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(nav2_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
+find_package(robot_localization REQUIRED)
+find_package(visualization_msgs REQUIRED)
 find_package(tf2 REQUIRED)
 find_package(tf2_ros REQUIRED)
 find_package(ament_index_cpp REQUIRED)
@@ -42,6 +44,7 @@ target_link_libraries(patrol_bt_nodes PRIVATE
   sensor_msgs::sensor_msgs__rosidl_typesupport_cpp
   nav2_msgs::nav2_msgs__rosidl_typesupport_cpp
   geometry_msgs::geometry_msgs__rosidl_typesupport_cpp
+  robot_localization::robot_localization__rosidl_typesupport_cpp
   tf2::tf2
   tf2_ros::tf2_ros
   ament_index_cpp::ament_index_cpp
@@ -64,6 +67,8 @@ target_link_libraries(patrol_commander PRIVATE
   sensor_msgs::sensor_msgs__rosidl_typesupport_cpp
   nav2_msgs::nav2_msgs__rosidl_typesupport_cpp
   geometry_msgs::geometry_msgs__rosidl_typesupport_cpp
+  robot_localization::robot_localization__rosidl_typesupport_cpp
+  visualization_msgs::visualization_msgs__rosidl_typesupport_cpp
   tf2::tf2
   tf2_ros::tf2_ros
   ament_index_cpp::ament_index_cpp

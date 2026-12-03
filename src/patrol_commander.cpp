@@ -20,6 +20,7 @@
 
 #include <rclcpp/rclcpp.hpp>
 #include <behaviortree_cpp/bt_factory.h>
+#include <visualization_msgs/msg/marker_array.hpp>
 #include <algorithm>
 #include <thread>
 
@@ -37,6 +38,50 @@
 namespace
 {
 using Status = turtlebot3_autonomous_patrol::msg::PatrolStatus;
+
+using Marker = visualization_msgs::msg::Marker;
+using MarkerArray = visualization_msgs::msg::MarkerArray;
+
+void append_stop_markers(
+  MarkerArray& array, NavigateToRoom& stop, std::size_t index, std::string& last_error,
+  const rclcpp::Logger& logger)
+{
+  const std::string number = "Stop " + std::to_string(index + 1);
+  const auto label = stop.stop_label();
+  Marker marker;
+  marker.header.frame_id = "map";
+  marker.ns = "patrol_stops";
+  marker.id = static_cast<int>(2 * index);
+  marker.pose.orientation.w = 1.0;
+  marker.type = Marker::SPHERE;
+  marker.scale.x = marker.scale.y = marker.scale.z = 0.25;
+  marker.color.r = 1.0;
+  marker.color.g = 0.65;
+  marker.color.a = 1.0;
+  try
+  {
+    marker.pose.position = stop.resolve_stop();
+    marker.pose.position.z = 0.12;
+    last_error.clear();
+  }
+  catch (const std::exception& error)
+  {
+    if (last_error != error.what())
+    {
+      last_error = error.what();
+      RCLCPP_WARN(logger, "Cannot mark %s: %s", label.empty() ? number.c_str() : label.c_str(),
+        last_error.c_str());
+    }
+    marker.action = Marker::DELETE;
+  }
+  array.markers.push_back(marker);
+  ++marker.id;
+  marker.type = Marker::TEXT_VIEW_FACING;
+  marker.pose.position.z = 0.5;
+  marker.scale.z = 0.35;
+  marker.text = label.empty() || label == "patrol stop" ? number : label;
+  array.markers.push_back(std::move(marker));
+}
 
 Status patrol_status(BT::Tree& tree, const BT::Blackboard::Ptr& board,
                      bool have_battery, const std::string& hold_reason)
@@ -125,6 +170,11 @@ int main(int argc, char** argv)
   auto blackboard = BT::Blackboard::create();
   blackboard->set("node", node);
 
+  rcl_interfaces::msg::ParameterDescriptor gps_mode;
+  gps_mode.description = "Resolve patrol stop positions from latitude and longitude using /fromLL";
+  gps_mode.read_only = true;
+  node->declare_parameter<bool>("ignore_local_xy", false, gps_mode);
+
   // load the patrol tree from XML
   std::string xml_path =
     node->declare_parameter<std::string>("bt_xml_path", "");
@@ -150,12 +200,17 @@ int main(int argc, char** argv)
   // Tick the tree at 10 Hz once the startup prerequisites are satisfied.
   // try/catch prevents one bad node from crashing the whole commander
   std::vector<PatrolRoute*> routes;
+  std::vector<NavigateToRoom*> patrol_stops;
   std::vector<CheckBattery*> battery_checks;
   std::vector<ChargeBattery*> chargers;
   tree.applyVisitor([&](BT::TreeNode* bt_node) {
     if (auto* route = dynamic_cast<PatrolRoute*>(bt_node))
     {
       routes.push_back(route);
+    }
+    if (auto* stop = dynamic_cast<NavigateToRoom*>(bt_node))
+    {
+      patrol_stops.push_back(stop);
     }
     if (auto* battery = dynamic_cast<CheckBattery*>(bt_node))
     {
@@ -172,12 +227,18 @@ int main(int argc, char** argv)
   const auto navigation = PatrolNavigation::get(blackboard);
   const auto status_pub = node->create_publisher<Status>(
     "/patrol/status", rclcpp::QoS(1).reliable().transient_local());
+  const auto stop_markers_pub = node->create_publisher<MarkerArray>(
+    "/patrol/stop_markers", rclcpp::QoS(1).reliable().transient_local());
   PatrolCommands commands(node, blackboard, routes.size() == 1 ? routes.front() : nullptr,
                           chargers.size() == 1 ? chargers.front() : nullptr);
   std::thread spin_thread([&executor]() { executor.spin(); });
   using Clock = std::chrono::steady_clock;
   auto next_status = Clock::now();
   Status last_status;
+  auto next_marker_refresh = Clock::now();
+  MarkerArray stop_markers;
+  std::vector<std::string> marker_errors(patrol_stops.size());
+  std::size_t next_marker_stop = 0;
   rclcpp::Rate rate(10);
   while (rclcpp::ok())
   {
@@ -240,6 +301,18 @@ int main(int argc, char** argv)
     catch (const BT::BehaviorTreeException& e)
     {
       RCLCPP_ERROR(node->get_logger(), "BT tick error: %s", e.what());
+    }
+    if (!patrol_stops.empty() && Clock::now() >= next_marker_refresh)
+    {
+      append_stop_markers(stop_markers, *patrol_stops[next_marker_stop], next_marker_stop,
+        marker_errors[next_marker_stop], node->get_logger());
+      if (++next_marker_stop == patrol_stops.size())
+      {
+        stop_markers_pub->publish(stop_markers);
+        stop_markers.markers.clear();
+        next_marker_stop = 0;
+        next_marker_refresh = Clock::now() + std::chrono::seconds(5);
+      }
     }
     rate.sleep();
   }
