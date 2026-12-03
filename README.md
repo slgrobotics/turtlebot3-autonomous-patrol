@@ -533,7 +533,7 @@ ros2 topic echo /bt_log --field data | grep --line-buffered -E 'CheckBattery|Cha
 
 ## Run custom scripts at patrol stops
 
-Use [`RunPatrolTask`](include/turtlebot3_autonomous_patrol/run_patrol_task.hpp) after a successful navigation action to run a stop-specific task. Each task is an independent executable and reads its own parameters. A stop without a task entry continues immediately.
+Use [`RunPatrolTask`](https://github.com/slgrobotics/turtlebot3-autonomous-patrol/blob/lyrical/include/turtlebot3_autonomous_patrol/run_patrol_task.hpp) after a successful navigation action to run a stop-specific task. Each task is an independent executable and reads its own parameters. A stop without a task entry continues immediately.
 
 ```xml
 <Sequence>
