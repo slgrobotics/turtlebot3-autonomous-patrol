@@ -139,7 +139,8 @@ The route has six stops with the same structure. This excerpt shows the first st
 </ReactiveSequence>
 ```
 
-See the [complete Four Rooms behavior tree](https://github.com/slgrobotics/articubot_one/blob/lyrical/robots/seggy/behavior_trees/seggy_four_rooms_patrol_bt.xml).
+See the [complete Four Rooms behavior tree](https://github.com/slgrobotics/articubot_one/blob/lyrical/robots/seggy/behavior_trees/seggy_four_rooms_patrol_bt.xml)
+and the [complete Test Patrol World behavior tree](https://github.com/slgrobotics/articubot_one/blob/lyrical/robots/dragger/behavior_trees/dragger_test_world_patrol_bt.xml)
 
 **Interrupting a drive when an object appears.** This is the trick worth understanding.
 `DetectObject` sits inside an `Inverter`, inside a `ReactiveSequence`. A `ReactiveSequence`
