@@ -6,6 +6,7 @@
 #include <cmath>
 #include <cstdint>
 #include <random>
+#include <unordered_map>
 #include <unordered_set>
 #include <memory>
 #include <mutex>
@@ -25,6 +26,7 @@
 #include <rclcpp_action/rclcpp_action.hpp>
 #include <sensor_msgs/msg/battery_state.hpp>
 #include <std_msgs/msg/bool.hpp>
+#include <std_msgs/msg/string.hpp>
 #include <yaml-cpp/yaml.h>
 #include "turtlebot3_autonomous_patrol/bt_logger.hpp"
 #include <nlohmann/json.hpp>
@@ -77,6 +79,33 @@ public:
     {
       load_docks(docks_file);
     }
+    if (gps_docking_)
+    {
+      staging_sub_ = node->create_subscription<std_msgs::msg::String>(
+        "dock_detector/resolved_staging_poses", rclcpp::QoS(1).transient_local(),
+        [this, logger = node->get_logger()](const std_msgs::msg::String& msg) {
+          try
+          {
+            const auto poses = nlohmann::json::parse(msg.data);
+            std::unordered_map<std::string, geometry_msgs::msg::PoseStamped> resolved;
+            for (const auto& dock : candidates_)
+            {
+              const auto pose = poses.at(dock.id).get<std::vector<double>>();
+              if (pose.size() != 3 || !finite(pose))
+              {
+                throw std::invalid_argument("Invalid resolved staging pose for " + dock.id);
+              }
+              resolved.emplace(dock.id, pose_at("map", pose[0], pose[1], pose[2]));
+            }
+            std::lock_guard<std::mutex> lock(staging_mutex_);
+            resolved_staging_ = std::move(resolved);
+          }
+          catch (const std::exception& error)
+          {
+            RCLCPP_WARN(logger, "Cannot load GPS dock staging poses: %s", error.what());
+          }
+        });
+    }
     if (std::any_of(candidates_.begin(), candidates_.end(), [](const Candidate& dock) {
           return dock.max_retries > 0 && !dock.retry_pose.empty();
         }))
@@ -118,10 +147,10 @@ public:
     auto docks = nlohmann::json::array();
     for (const auto& dock : candidates_)
     {
-      const auto& pose = dock.staging_pose;
       nlohmann::json staging;
-      if (staging_configured_)
+      if (const auto target = staging_pose(dock))
       {
+        const auto& pose = *target;
         const bool in_map = pose.header.frame_id == "map";
         staging = {{"frame_id", pose.header.frame_id},
                    {in_map ? "x_map_frame_m" : "x", pose.pose.position.x},
@@ -333,12 +362,22 @@ private:
     simulate_recharge_ = simulate && simulate.as<bool>();
     const auto catalogue = YAML::LoadFile(config["docking_catalogue"].as<std::string>())
       ["dock_detector"]["ros__parameters"];
-    const auto ids = catalogue["dock_ids"].as<std::vector<std::string>>();
+    const auto coordinate_mode = catalogue["coordinate_mode"].as<std::string>("xy");
+    if (coordinate_mode != "gps" && coordinate_mode != "xy")
+    {
+      throw std::invalid_argument("Unknown docking coordinate_mode: " + coordinate_mode);
+    }
+    gps_docking_ = coordinate_mode == "gps";
+    const auto docks = catalogue["docks"];
+    if (!docks.IsMap() || docks.size() == 0)
+    {
+      throw std::invalid_argument("docks must be a nonempty mapping for a named catalogue");
+    }
     const auto frame = catalogue["expected_frame"].as<std::string>("map");
     double staging_offset = 0.0;
     double staging_yaw_offset = 0.0;
     const auto docking_params_file = config["docking_params_file"].as<std::string>("");
-    if (!docking_params_file.empty() || strategy_ == Strategy::Closest)
+    if (!gps_docking_ && (!docking_params_file.empty() || strategy_ == Strategy::Closest))
     {
       const auto settings = YAML::LoadFile(docking_params_file)
         ["docking_server"]["ros__parameters"]["lidar_dock"];
@@ -358,7 +397,7 @@ private:
       Candidate dock;
       dock.id = entry["dock_id"].as<std::string>();
       if (dock.id.empty() || !seen.insert(dock.id).second ||
-          std::find(ids.begin(), ids.end(), dock.id) == ids.end())
+          !docks[dock.id])
       {
         throw std::invalid_argument("Empty, duplicate or unknown dock_id: " + dock.id);
       }
@@ -376,18 +415,32 @@ private:
         throw std::invalid_argument("Invalid max_dock_retries or dock_retry_pose for " + dock.id);
       }
 
-      const auto prior = catalogue["docks"][dock.id];
-      const auto x = prior["expected_dock_x"].as<double>();
-      const auto y = prior["expected_dock_y"].as<double>();
-      const auto yaw = prior["expected_dock_yaw_deg"].as<double>() * std::acos(-1.0) / 180.0;
-      if (!finite({x, y, yaw, staging_offset, staging_yaw_offset}) || frame.empty())
+      if (!gps_docking_)
       {
-        throw std::invalid_argument("Invalid catalogue pose or staging offsets for " + dock.id);
+        const auto prior = docks[dock.id];
+        const auto x = prior["x_map_frame_m"].as<double>();
+        const auto y = prior["y_map_frame_m"].as<double>();
+        const auto yaw = prior["yaw_map_frame_deg"].as<double>() * std::acos(-1.0) / 180.0;
+        if (!finite({x, y, yaw, staging_offset, staging_yaw_offset}) || frame.empty())
+        {
+          throw std::invalid_argument("Invalid catalogue pose or staging offsets for " + dock.id);
+        }
+        dock.staging_pose = pose_at(frame, x + staging_offset * std::cos(yaw),
+          y + staging_offset * std::sin(yaw), yaw + staging_yaw_offset);
       }
-      dock.staging_pose = pose_at(frame, x + staging_offset * std::cos(yaw),
-        y + staging_offset * std::sin(yaw), yaw + staging_yaw_offset);
       candidates_.push_back(std::move(dock));
     }
+  }
+
+  std::optional<geometry_msgs::msg::PoseStamped> staging_pose(const Candidate& dock) const
+  {
+    if (!gps_docking_)
+    {
+      return staging_configured_ ? std::optional(dock.staging_pose) : std::nullopt;
+    }
+    std::lock_guard<std::mutex> lock(staging_mutex_);
+    const auto found = resolved_staging_.find(dock.id);
+    return found == resolved_staging_.end() ? std::nullopt : std::optional(found->second);
   }
 
   static bool finite(const std::vector<double>& values)
@@ -507,8 +560,15 @@ private:
       BTLogger::log("ChargeBattery: waiting for /compute_path_to_pose");
       return BT::NodeStatus::RUNNING;
     }
+    const auto target = staging_pose(candidates_[planning_index_]);
+    if (!target)
+    {
+      deadline_ = now + std::chrono::seconds(5);
+      BTLogger::log("ChargeBattery: waiting for resolved GPS staging poses");
+      return BT::NodeStatus::RUNNING;
+    }
     Plan::Goal goal;
-    goal.goal = candidates_[planning_index_].staging_pose;
+    goal.goal = *target;
     goal.use_start = false;
     send(plan_client_, goal, plan_);
     deadline_ = now + std::chrono::seconds(10);
@@ -786,7 +846,8 @@ private:
       (recharge_start_->get_subscription_count() && recharge_stop_->get_subscription_count());
     const bool dock_ready = dock_client_->action_server_is_ready();
     const bool undock_ready = undock_client_->action_server_is_ready();
-    if (dock_ready && undock_ready && recharge_ready)
+    if (dock_ready && undock_ready && recharge_ready &&
+        (!gps_docking_ || staging_pose(candidate()).has_value()))
     {
       if (!preparation_.ready())
       {
@@ -804,7 +865,8 @@ private:
     else if (Clock::now() >= deadline_)
     {
       const char* unavailable = !dock_ready ? "/dock_robot" :
-        !undock_ready ? "/undock_robot" : "Gazebo recharge bridge";
+        !undock_ready ? "/undock_robot" : !recharge_ready ? "Gazebo recharge bridge" :
+        "resolved GPS staging poses";
       BTLogger::log(std::string("ChargeBattery: waiting for ") + unavailable + " to become available");
       deadline_ = Clock::now() + std::chrono::seconds(30);
     }
@@ -1066,6 +1128,10 @@ private:
   Strategy strategy_{Strategy::Priority};
   bool simulate_recharge_{false};
   bool staging_configured_{false};
+  bool gps_docking_{false};
+  mutable std::mutex staging_mutex_;
+  std::unordered_map<std::string, geometry_msgs::msg::PoseStamped> resolved_staging_;
+  rclcpp::Subscription<std_msgs::msg::String>::SharedPtr staging_sub_;
   std::vector<Candidate> candidates_;
   std::vector<std::pair<double, std::size_t>> order_;
   std::size_t candidate_index_{0};

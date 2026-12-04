@@ -73,17 +73,17 @@ public:
       }
     }
 
-    if (charger_)
-    {
-      dock_catalogue_ = nlohmann::json{
-        {"docks", charger_->charging_docks()},
-        {"default_target_percent", charger_->default_target_percent()}}.dump();
-    }
     list_ = node->create_service<Catalogue>("/patrol/list_tools",
       [this](const std::shared_ptr<Catalogue::Request>, std::shared_ptr<Catalogue::Response> response) {
         response->catalogue_yaml = catalogue_.yaml;
         response->diagnostic = catalogue_.diagnostic;
-        response->docks_json = dock_catalogue_;
+        response->docks_json = "{}";
+        if (charger_)
+        {
+          response->docks_json = nlohmann::json{
+            {"docks", charger_->charging_docks()},
+            {"default_target_percent", charger_->default_target_percent()}}.dump();
+        }
         if (route_)
         {
           response->stop_ids = route_->stops();
@@ -647,7 +647,7 @@ private:
   bool manual_stay_{false};
   bool dock_cleanup_pending_{false};
   std::chrono::steady_clock::time_point manual_deadline_;
-  std::string dock_catalogue_{"{}"}, manual_dock_id_;
+  std::string manual_dock_id_;
   turtlebot3_autonomous_patrol::msg::PatrolPauseContext pause_context_;
   turtlebot3_autonomous_patrol::msg::PatrolCommandResult command_result_;
   std::size_t saved_cursor_{0};
