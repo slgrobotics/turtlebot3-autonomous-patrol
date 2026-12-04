@@ -21,7 +21,11 @@
 #include <rclcpp/rclcpp.hpp>
 #include <behaviortree_cpp/bt_factory.h>
 #include <visualization_msgs/msg/marker_array.hpp>
+#include <nlohmann/json.hpp>
 #include <algorithm>
+#include <cmath>
+#include <mutex>
+#include <unordered_map>
 #include <thread>
 
 #include "turtlebot3_autonomous_patrol/check_battery.hpp"
@@ -34,6 +38,7 @@
 #include "turtlebot3_autonomous_patrol/run_patrol_task.hpp"
 #include "turtlebot3_autonomous_patrol/patrol_route.hpp"
 #include "turtlebot3_autonomous_patrol/patrol_commands.hpp"
+#include "turtlebot3_autonomous_patrol/srv/list_patrol_stops.hpp"
 
 namespace
 {
@@ -42,9 +47,31 @@ using Status = turtlebot3_autonomous_patrol::msg::PatrolStatus;
 using Marker = visualization_msgs::msg::Marker;
 using MarkerArray = visualization_msgs::msg::MarkerArray;
 
+using Json = nlohmann::json;
+using ListStops = turtlebot3_autonomous_patrol::srv::ListPatrolStops;
+
+Json stop_details(const NavigateToRoom& stop)
+{
+  const auto coordinate = [&stop](const char* port) -> Json {
+    const auto value = stop.saved_coordinate(port);
+    return value ? Json(*value) : Json(nullptr);
+  };
+  const auto label = stop.stop_label();
+  const auto yaw = stop.saved_coordinate("yaw");
+  return {
+    {"label", label.empty() ? Json(nullptr) : Json(label)},
+    {"saved_xy", {{"x", coordinate("x")}, {"y", coordinate("y")}}},
+    {"latitude", coordinate("latitude")},
+    {"longitude", coordinate("longitude")},
+    {"yaw_map_frame_deg", yaw ? Json(*yaw * 180.0 / std::acos(-1.0)) : Json(nullptr)},
+    {"goal_xy", nullptr},
+    {"diagnostic", "Waiting for first waypoint refresh"},
+  };
+}
+
 void append_stop_markers(
   MarkerArray& array, NavigateToRoom& stop, std::size_t index, std::string& last_error,
-  const rclcpp::Logger& logger)
+  const rclcpp::Logger& logger, Json& details)
 {
   const std::string number = "Stop " + std::to_string(index + 1);
   const auto label = stop.stop_label();
@@ -58,9 +85,12 @@ void append_stop_markers(
   marker.color.r = 1.0;
   marker.color.g = 0.65;
   marker.color.a = 1.0;
+  details = stop_details(stop);
   try
   {
     marker.pose.position = stop.resolve_stop();
+    details["goal_xy"] = {{"x", marker.pose.position.x}, {"y", marker.pose.position.y}};
+    details["diagnostic"] = "";
     marker.pose.position.z = 0.12;
     last_error.clear();
   }
@@ -72,6 +102,7 @@ void append_stop_markers(
       RCLCPP_WARN(logger, "Cannot mark %s: %s", label.empty() ? number.c_str() : label.c_str(),
         last_error.c_str());
     }
+    details["diagnostic"] = error.what();
     marker.action = Marker::DELETE;
   }
   array.markers.push_back(marker);
@@ -173,7 +204,7 @@ int main(int argc, char** argv)
   rcl_interfaces::msg::ParameterDescriptor gps_mode;
   gps_mode.description = "Resolve patrol stop positions from latitude and longitude using /fromLL";
   gps_mode.read_only = true;
-  node->declare_parameter<bool>("ignore_local_xy", false, gps_mode);
+  const bool ignore_local_xy = node->declare_parameter<bool>("ignore_local_xy", false, gps_mode);
 
   // load the patrol tree from XML
   std::string xml_path =
@@ -231,6 +262,70 @@ int main(int argc, char** argv)
     "/patrol/stop_markers", rclcpp::QoS(1).reliable().transient_local());
   PatrolCommands commands(node, blackboard, routes.size() == 1 ? routes.front() : nullptr,
                           chargers.size() == 1 ? chargers.front() : nullptr);
+  std::unordered_map<NavigateToRoom*, Json> waypoint_details;
+  for (auto* stop : patrol_stops)
+  {
+    waypoint_details.emplace(stop, stop_details(*stop));
+  }
+  const auto* route = routes.size() == 1 ? routes.front() : nullptr;
+  std::vector<std::vector<NavigateToRoom*>> route_waypoints;
+  if (route && route->childrenCount() == route->stops().size())
+  {
+    for (auto* child : route->children())
+    {
+      auto& waypoints = route_waypoints.emplace_back();
+      BT::applyRecursiveVisitor(child, [&waypoints](BT::TreeNode* entry) {
+        if (auto* stop = dynamic_cast<NavigateToRoom*>(entry))
+        {
+          waypoints.push_back(stop);
+        }
+      });
+    }
+  }
+  std::mutex stop_snapshot_mutex;
+  std::string stop_snapshot;
+  const auto refresh_stop_snapshot = [&]() {
+    Json details = Json::array();
+    std::string diagnostic;
+    std::vector<std::string> stop_ids;
+    if (route)
+    {
+      stop_ids = route->stops();
+      for (std::size_t i = 0; i < route_waypoints.size(); ++i)
+      {
+        if (route_waypoints[i].empty())
+        {
+          details.push_back({{"stop_id", stop_ids[i]}, {"diagnostic", "No navigation waypoint"}});
+        }
+        for (auto* stop : route_waypoints[i])
+        {
+          auto waypoint = waypoint_details.at(stop);
+          waypoint["stop_id"] = stop_ids[i];
+          details.push_back(std::move(waypoint));
+        }
+      }
+      if (route_waypoints.size() != stop_ids.size())
+      {
+        diagnostic = "PatrolRoute requires one child per stop ID";
+      }
+    }
+    else
+    {
+      diagnostic = "Expected one named PatrolRoute";
+    }
+    auto snapshot = Json{
+      {"stop_ids", stop_ids}, {"stops", std::move(details)}, {"diagnostic", diagnostic},
+      {"frame_id", "map"}, {"coordinate_mode", ignore_local_xy ? "gps" : "xy"}
+    }.dump();
+    std::lock_guard<std::mutex> lock(stop_snapshot_mutex);
+    stop_snapshot = std::move(snapshot);
+  };
+  refresh_stop_snapshot();
+  const auto list_stops_service = node->create_service<ListStops>("/patrol/list_stops",
+    [&](const std::shared_ptr<ListStops::Request>, std::shared_ptr<ListStops::Response> response) {
+      std::lock_guard<std::mutex> lock(stop_snapshot_mutex);
+      response->stops_json = stop_snapshot;
+    });
   std::thread spin_thread([&executor]() { executor.spin(); });
   using Clock = std::chrono::steady_clock;
   auto next_status = Clock::now();
@@ -304,10 +399,12 @@ int main(int argc, char** argv)
     }
     if (!patrol_stops.empty() && Clock::now() >= next_marker_refresh)
     {
-      append_stop_markers(stop_markers, *patrol_stops[next_marker_stop], next_marker_stop,
-        marker_errors[next_marker_stop], node->get_logger());
+      auto* stop = patrol_stops[next_marker_stop];
+      append_stop_markers(stop_markers, *stop, next_marker_stop,
+        marker_errors[next_marker_stop], node->get_logger(), waypoint_details.at(stop));
       if (++next_marker_stop == patrol_stops.size())
       {
+        refresh_stop_snapshot();
         stop_markers_pub->publish(stop_markers);
         stop_markers.markers.clear();
         next_marker_stop = 0;

@@ -30,6 +30,7 @@ rosidl_generate_interfaces(${PROJECT_NAME}
   "action/MockArmOperation.action"
   "action/PatrolCommand.action"
   "srv/ListPatrolTools.srv"
+  "srv/ListPatrolStops.srv"
   "msg/PatrolStatus.msg"
   "msg/PatrolPauseContext.msg"
   "msg/PatrolCommandResult.msg"

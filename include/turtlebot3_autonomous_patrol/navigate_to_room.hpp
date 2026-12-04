@@ -90,6 +90,16 @@ public:
     return label ? label.value() : std::string{};
   }
 
+  std::optional<double> saved_coordinate(const char* port) const
+  {
+    const auto value = getInput<double>(port);
+    if (value && std::isfinite(value.value()))
+    {
+      return value.value();
+    }
+    return std::nullopt;
+  }
+
   geometry_msgs::msg::Point resolve_stop()
   {
     bool gps_mode = false;

@@ -277,7 +277,7 @@ running server over Streamable HTTP.
 1. Install the SDK in a virtual environment with access to system Python packages.
 
    ```bash
-   sudo apt install python3-venv
+   sudo apt install python3-venv python3-geographiclib
    python3 -m venv --system-site-packages "$HOME/patrol-mcp-env"
    "$HOME/patrol-mcp-env/bin/python" -m pip install 'mcp>=1.20,<2'
    ```
@@ -337,9 +337,17 @@ Install the Python virtual environment and MCP SDK once. The
 needed by ROS.
 
 ```bash
-sudo apt install python3-venv
+sudo apt install python3-venv python3-geographiclib
 python3 -m venv --system-site-packages "$HOME/patrol-mcp-env"
 "$HOME/patrol-mcp-env/bin/python" -m pip install 'mcp>=1.20,<2'
+```
+
+If an existing MCP environment reports `ModuleNotFoundError: No module named
+'geographiclib'`, install GeographicLib into that environment and restart the
+MCP server. This also applies to stdio. A workspace rebuild is unnecessary.
+
+```bash
+"$HOME/patrol-mcp-env/bin/python" -m pip install 'geographiclib==2.1'
 ```
 
 After building the patrol package, run these commands in the terminal that
@@ -383,10 +391,10 @@ from Seggy's four-rooms simulation:
 | `plan_nav_route` | Check whether Nav2 can plan a path from the current pose without moving. |
 | `list_charging_docks` | List configured charging docks and their staging poses. |
 | `dock_and_charge` | Charge at a selected dock, then resume patrol or stay docked. |
-| `set_nav_goal` | Navigate to a map pose while patrol is paused. Success means arrival. |
+| `set_nav_goal` | Navigate to map XY or GPS coordinates while patrol is paused. Success means arrival. |
 | `resume_patrol` | Hand control back to Patrol Commander. Use `at_stop` to select a specific waypoint. |
 | `restart_patrol_at_stop` | Interrupt the running patrol and redirect it. Success means Nav2 accepted. |
-| `list_patrol_stops` | List the stop IDs in patrol route order. |
+| `list_patrol_stops` | List patrol stops in route order, with saved XY, latitude and longitude, yaw, and resolved goal XY when available. |
 | `wait_at_stop` | Wait for a configured duration using elapsed real time. |
 | `rotate_in_place` | Turn Seggy in place and measure the rotation with wheel odometry. |
 | `play_with_aplay` | Play a prerecorded WAV through the host speaker. |
@@ -407,6 +415,14 @@ from Seggy's four-rooms simulation:
   outcome, message, completion time, and relevant tool or target. Planning
   and status queries leave it intact. The two timestamps use wall-clock
   Unix time in ROS `sec` and `nanosec` fields.
+- `list_patrol_stops` returns `stop_ids` and a flat `stops` array in route order.
+  Each navigation waypoint has its own row with a `stop_id`, label, saved XY,
+  latitude and longitude in degrees, and resolved goal XY from the latest
+  marker sweep. The heading fields are `yaw_map_frame_deg` counterclockwise
+  from map +X and `yaw_true_north_deg` clockwise from true north. The latter
+  uses `/toLL` at the resolved goal. Missing values are `null`. If a conversion
+  fails, the row reports a goal or heading diagnostic.
+
 - `restart_patrol_at_stop` takes a stop ID and calls `/patrol/restart_at_stop`.
   It forwards action stages as MCP progress notifications when requested by
   the client. Success means Nav2 accepted the new goal. Watch status for arrival.
@@ -415,12 +431,18 @@ from Seggy's four-rooms simulation:
   cancellation. This tool can cause the robot to move.
 
 - `plan_nav_route` asks Nav2 to plan from the robot's current pose without
-  commanding movement. It takes map `x` and `y` in meters, optional `yaw_deg`
-  (defaults to the current map heading), and `timeout_s` (defaults to 10).
-  A successful result includes `path_length_m`. Reachability describes the
-  planner's result at the time of the call.
+  commanding movement. Pass either map `x` and `y` in meters or `latitude` and
+  `longitude` in decimal degrees. Use at most one heading input.
+  `yaw_map_frame_deg` is counterclockwise from map +X. `yaw_true_north_deg`
+  is clockwise from true north. With neither, Nav2 uses the current map heading.
+  GPS targets use `/fromLL`. A true-north heading for a map XY target also uses
+  `/toLL`. Geographic conversion must succeed before the tool sends a goal.
+  The default `timeout_s` is 10. A successful result includes `path_length_m`.
+  Reachability describes the planner's result at the time of the call.
 - `set_nav_goal` accepts the same pose arguments and waits for arrival
-  (default timeout 300 seconds). Call `pause_patrol` first and wait for
+  (default timeout 300 seconds). For example, pass
+  `{"latitude": 33.1998772955, "longitude": -86.2997815670, "yaw_true_north_deg": 90}`
+  to face true east at a GPS target. Call `pause_patrol` first and wait for
   `external_control_granted`. Pass `external_motion_finished: true` once the
   base is free of external commands. Patrol Commander runs travel preparation
   and owns the Nav2 goal. Low battery can interrupt the move. The route stays

@@ -30,6 +30,7 @@ import threading
 import time
 
 from action_msgs.msg import GoalStatus
+from geographiclib.geodesic import Geodesic
 from geometry_msgs.msg import PoseStamped
 from mcp import types
 from mcp.server import Server
@@ -42,13 +43,14 @@ from rclpy.executors import SingleThreadedExecutor
 from rclpy.qos import DurabilityPolicy, QoSProfile, ReliabilityPolicy
 from rclpy.signals import SignalHandlerOptions
 from rclpy.time import Time
+from robot_localization.srv import FromLL, ToLL
 from rosidl_runtime_py.convert import message_to_ordereddict
 from sensor_msgs.msg import BatteryState
 from tf2_ros import Buffer, TransformException, TransformListener
 
 from turtlebot3_autonomous_patrol.action import PatrolCommand, RestartPatrol
 from turtlebot3_autonomous_patrol.msg import PatrolStatus
-from turtlebot3_autonomous_patrol.srv import ListPatrolTools
+from turtlebot3_autonomous_patrol.srv import ListPatrolStops, ListPatrolTools
 
 
 def command_name(command):
@@ -70,7 +72,7 @@ def describe_last_command(command):
     if command['has_target_pose']:
         result['target_pose'] = {'frame_id': 'map', 'x': command['target_x'], 'y': command['target_y']}
         if command['has_target_yaw']:
-            result['target_pose']['yaw_deg'] = command['target_yaw_deg']
+            result['target_pose']['yaw_map_frame_deg'] = command['target_yaw_deg']
     return result
 
 
@@ -91,7 +93,10 @@ class PatrolBridge:
         self.transforms = Buffer()
         self.transform_listener = TransformListener(self.transforms, self.node)
         self.command = ActionClient(self.node, PatrolCommand, '/patrol/command')
+        self.from_ll = self.node.create_client(FromLL, '/fromLL')
+        self.to_ll = self.node.create_client(ToLL, '/toLL')
         self.catalogue = self.node.create_client(ListPatrolTools, '/patrol/list_tools')
+        self.stop_details = self.node.create_client(ListPatrolStops, '/patrol/list_stops')
         self.tools = {}
         self.executor = SingleThreadedExecutor()
         self.executor.add_node(self.node)
@@ -168,13 +173,34 @@ EXTERNAL_FINISHED = {
 NAV_POSE = {
     'x': {'type': 'number', 'description': 'Map X coordinate in meters.'},
     'y': {'type': 'number', 'description': 'Map Y coordinate in meters.'},
-    'yaw_deg': {'type': 'number', 'description': 'Map heading in degrees. Defaults to current heading.'},
+    'latitude': {'type': 'number', 'minimum': -90, 'maximum': 90,
+                 'description': 'Latitude in decimal degrees.'},
+    'longitude': {'type': 'number', 'minimum': -180, 'maximum': 180,
+                  'description': 'Longitude in decimal degrees.'},
+    'yaw_map_frame_deg': {
+        'type': 'number', 'description': 'Degrees counterclockwise from map +X.'},
+    'yaw_true_north_deg': {
+        'type': 'number', 'description': 'Degrees clockwise from true north.'},
 }
+
+
+def nav_input_schema(**extra):
+    return {
+        **input_schema({**NAV_POSE, **extra}),
+        'oneOf': [
+            {'required': ['x', 'y'], 'not': {'anyOf': [
+                {'required': ['latitude']}, {'required': ['longitude']}]}},
+            {'required': ['latitude', 'longitude'], 'not': {'anyOf': [
+                {'required': ['x']}, {'required': ['y']}]}},
+        ],
+        'not': {'required': ['yaw_map_frame_deg', 'yaw_true_north_deg']},
+    }
+
 
 BUILT_INS = (
     types.Tool(name='get_patrol_status', description='Read the current patrol and battery status.',
                inputSchema=input_schema(), annotations=types.ToolAnnotations(readOnlyHint=True)),
-    types.Tool(name='list_patrol_stops', description='List the stop IDs in patrol route order.',
+    types.Tool(name='list_patrol_stops', description='List patrol stops in route order with available waypoint details.',
                inputSchema=input_schema(), annotations=types.ToolAnnotations(readOnlyHint=True)),
     types.Tool(name='restart_patrol_at_stop',
                description='Interrupt the running patrol and redirect it. Success means Nav2 accepted.',
@@ -184,9 +210,9 @@ BUILT_INS = (
                description='Pause and wait for Patrol Commander to grant external motion control.',
                inputSchema=input_schema({'timeout_s': TIMEOUT})),
     types.Tool(name='plan_nav_route',
-               description='Check whether Nav2 can plan a path from the current pose without moving.',
-               inputSchema=input_schema({**NAV_POSE, 'timeout_s': {**TIMEOUT, 'default': 10}},
-                                        ['x', 'y']),
+               description='Preview a path to map XY or GPS coordinates without moving. '
+                           'With no heading input, use the current map heading.',
+               inputSchema=nav_input_schema(timeout_s={**TIMEOUT, 'default': 10}),
                annotations=types.ToolAnnotations(readOnlyHint=True)),
     types.Tool(name='list_charging_docks',
                description='List configured charging docks and their staging poses.',
@@ -201,9 +227,10 @@ BUILT_INS = (
                    'external_motion_finished': EXTERNAL_FINISHED,
                }, ['dock_id'])),
     types.Tool(name='set_nav_goal',
-               description='Navigate to a map pose while patrol is paused. Success means arrival.',
-               inputSchema=input_schema({**NAV_POSE, 'timeout_s': TIMEOUT,
-                                         'external_motion_finished': EXTERNAL_FINISHED}, ['x', 'y'])),
+               description='Navigate to map XY or GPS coordinates while patrol is paused. '
+                           'With no heading input, use the current map heading. Success means arrival.',
+               inputSchema=nav_input_schema(timeout_s=TIMEOUT,
+                                            external_motion_finished=EXTERNAL_FINISHED)),
     types.Tool(name='resume_patrol',
                description='Hand control back to Patrol Commander. Use at_stop to select a specific waypoint.',
                inputSchema=input_schema({
@@ -245,15 +272,108 @@ def exposed_tool(entry):
                       inputSchema=input_schema(parameters, required))
 
 
-def nav_arguments(arguments):
-    pose = {key: float(arguments[key]) for key in NAV_POSE if key in arguments}
-    if not all(math.isfinite(value) for value in pose.values()):
+class GeographicConversionError(RuntimeError):
+    pass
+
+
+async def convert_position(client, request, name):
+    future = None
+    try:
+        async with asyncio.timeout(3):
+            while not client.service_is_ready():
+                await asyncio.sleep(0.1)
+            future = client.call_async(request)
+            return await wait_ros(future)
+    except TimeoutError as error:
+        reason = 'service unavailable' if future is None else 'request timed out'
+        raise GeographicConversionError(f'{name} {reason}') from error
+    finally:
+        if future is not None and not future.done():
+            client.remove_pending_request(future)
+
+
+async def map_point(bridge, latitude, longitude, altitude=0.0):
+    request = FromLL.Request()
+    request.ll_point.latitude = latitude
+    request.ll_point.longitude = longitude
+    request.ll_point.altitude = altitude
+    point = (await convert_position(bridge.from_ll, request, '/fromLL')).map_point
+    if not all(math.isfinite(value) for value in (point.x, point.y)):
+        raise GeographicConversionError('/fromLL returned invalid map coordinates')
+    return point
+
+
+async def geographic_point(bridge, x, y):
+    request = ToLL.Request()
+    request.map_point.x, request.map_point.y = x, y
+    point = (await convert_position(bridge.to_ll, request, '/toLL')).ll_point
+    if not (-90 <= point.latitude <= 90 and -180 <= point.longitude <= 180
+            and math.isfinite(point.altitude)):
+        raise GeographicConversionError('/toLL returned invalid geographic coordinates')
+    return point
+
+
+async def add_true_north_yaw(bridge, stop):
+    stop['yaw_true_north_deg'] = None
+    goal = stop.get('goal_xy')
+    heading = stop.get('yaw_map_frame_deg')
+    if goal is None or heading is None:
+        return
+
+    yaw = math.radians(heading)
+    try:
+        origin, ahead = await asyncio.gather(
+            geographic_point(bridge, goal['x'], goal['y']),
+            geographic_point(bridge, goal['x'] + math.cos(yaw), goal['y'] + math.sin(yaw)))
+        bearing = Geodesic.WGS84.Inverse(origin.latitude, origin.longitude,
+                                        ahead.latitude, ahead.longitude)
+        if not 0.1 <= bearing['s12'] <= 10.0:
+            raise GeographicConversionError('/toLL returned inconsistent positions for a one-meter offset')
+        stop['yaw_true_north_deg'] = bearing['azi1'] % 360.0
+    except GeographicConversionError as error:
+        stop['yaw_diagnostic'] = str(error)
+
+
+async def nav_arguments(bridge, arguments):
+    coordinates = {key: float(arguments[key]) for key in NAV_POSE if key in arguments}
+    if not all(math.isfinite(value) for value in coordinates.values()):
         raise ValueError('Navigation coordinates and heading must be finite')
+
+    gps_target = 'latitude' in coordinates
+    true_yaw = coordinates.get('yaw_true_north_deg')
+    altitude = 0.0
+    if gps_target:
+        latitude, longitude = coordinates['latitude'], coordinates['longitude']
+        origin = await map_point(bridge, latitude, longitude)
+        pose = {'x': origin.x, 'y': origin.y}
+    else:
+        pose = {key: coordinates[key] for key in ('x', 'y')}
+        if true_yaw is not None:
+            location = await geographic_point(bridge, pose['x'], pose['y'])
+            latitude, longitude, altitude = location.latitude, location.longitude, location.altitude
+            origin = await map_point(bridge, latitude, longitude, altitude)
+
+    if true_yaw is not None or (gps_target and origin.x == origin.y == 0):
+        # A short geodesic gives the direction at the target in the current map.
+        # Probe a zero reply as well because FromLL has no success field.
+        bearing = true_yaw if true_yaw is not None else 90.0
+        ahead = Geodesic.WGS84.Direct(latitude, longitude, bearing, 1.0)
+        reference = await map_point(bridge, ahead['lat2'], ahead['lon2'], altitude)
+        dx, dy = reference.x - origin.x, reference.y - origin.y
+        if not 0.1 <= math.hypot(dx, dy) <= 10.0:
+            raise GeographicConversionError('/fromLL returned inconsistent positions for a one-meter offset')
+    if true_yaw is not None:
+        pose['yaw_map_frame_deg'] = math.degrees(math.atan2(dy, dx))
+    elif 'yaw_map_frame_deg' in coordinates:
+        pose['yaw_map_frame_deg'] = coordinates['yaw_map_frame_deg']
     return pose
 
 
 async def plan_nav_route(bridge, arguments):
-    pose = nav_arguments(arguments)
+    try:
+        pose = await nav_arguments(bridge, arguments)
+    except GeographicConversionError as error:
+        return {'outcome': 'gps_conversion_failed', 'reachable': None, 'message': str(error)}
     if not bridge.plan.server_is_ready():
         return {'outcome': 'planner_unavailable', 'reachable': None}
 
@@ -261,8 +381,8 @@ async def plan_nav_route(bridge, arguments):
     target.header.frame_id = 'map'
     target.pose.position.x = pose['x']
     target.pose.position.y = pose['y']
-    if 'yaw_deg' in pose:
-        half_yaw = math.radians(pose['yaw_deg']) / 2
+    if 'yaw_map_frame_deg' in pose:
+        half_yaw = math.radians(pose['yaw_map_frame_deg']) / 2
         target.pose.orientation.z = math.sin(half_yaw)
         target.pose.orientation.w = math.cos(half_yaw)
     else:
@@ -398,8 +518,8 @@ async def ros_bridge(options):
         rclpy.try_shutdown()
 
 
-def make_server(bridge):
-    server = Server('Seggy Patrol')
+def make_server(bridge, server_name):
+    server = Server(server_name)
 
     @server.list_tools()
     async def list_tools():
@@ -412,8 +532,27 @@ def make_server(bridge):
         if name == 'get_patrol_status':
             return bridge.get_status()
         if name == 'list_patrol_stops':
+            try:
+                async with asyncio.timeout(3):
+                    while not bridge.stop_details.service_is_ready() and not bridge.catalogue.service_is_ready():
+                        await asyncio.sleep(0.1)
+                    if bridge.stop_details.service_is_ready():
+                        request = bridge.stop_details.call_async(ListPatrolStops.Request())
+                        try:
+                            payload = json.loads((await wait_ros(request)).stops_json)
+                        finally:
+                            if not request.done():
+                                bridge.stop_details.remove_pending_request(request)
+                    else:
+                        payload = None
+            except TimeoutError:
+                payload = None
+            if payload is not None:
+                await asyncio.gather(*(add_true_north_yaw(bridge, stop) for stop in payload['stops']))
+                return payload
             stops, diagnostic, _ = await read_catalogue(bridge)
-            return {'stop_ids': stops, 'diagnostic': diagnostic}
+            return {'stop_ids': stops, 'stops': [],
+                    'diagnostic': diagnostic or 'Patrol stop details service unavailable'}
         if name == 'restart_patrol_at_stop':
             stop = arguments['stop_id'].strip()
             if not stop:
@@ -442,8 +581,12 @@ def make_server(bridge):
             result = await call_action(bridge.command, goal, ctx, timeout + 10, success)
             return dict(result, dock_id=options['dock_id'])
         if name == 'set_nav_goal':
+            try:
+                pose = await nav_arguments(bridge, arguments)
+            except GeographicConversionError as error:
+                return {'outcome': 'gps_conversion_failed', 'message': str(error)}
             goal = PatrolCommand.Goal(
-                command='set_nav_goal', arguments_json=json.dumps(nav_arguments(arguments)),
+                command='set_nav_goal', arguments_json=json.dumps(pose, allow_nan=False),
                 external_motion_finished=arguments.get('external_motion_finished', False))
             return await call_action(bridge.command, goal, ctx, arguments.get('timeout_s', 300),
                                      'arrived')
@@ -504,7 +647,7 @@ async def serve_http(server, options):
 
 async def serve(options):
     async with ros_bridge(options) as bridge:
-        server = make_server(bridge)
+        server = make_server(bridge, options.server_name)
         if options.transport == 'streamable-http':
             await serve_http(server, options)
         else:
@@ -514,6 +657,8 @@ async def serve(options):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument('--server-name', default='Autonomous Patrol Server',
+                        help='Name advertised to MCP clients (default: %(default)s)')
     parser.add_argument('--transport', choices=('stdio', 'streamable-http'), default='stdio',
                         help='MCP transport (default: stdio)')
     parser.add_argument('--host', default='0.0.0.0', help='HTTP bind address (default: 0.0.0.0)')
@@ -529,7 +674,7 @@ def main():
     http_settings = (f'host={options.host!r}, port={options.port}, '
                      if options.transport == 'streamable-http' else '')
     print(f'Patrol MCP configuration: transport={options.transport!r}, {http_settings}'
-          f'status_topic={options.status_topic!r}, '
+          f'server_name={options.server_name!r}, status_topic={options.status_topic!r}, '
           f'restart_action={options.restart_action!r}, status_stale_s={options.status_stale_s}',
           file=sys.stderr, flush=True)
     os.environ["RCUTILS_LOGGING_USE_STDOUT"] = "0"

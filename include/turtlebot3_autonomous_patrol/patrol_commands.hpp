@@ -46,14 +46,14 @@ public:
     // Keep the built-in names and descriptions in sync with the MCP adapter.
     static constexpr std::pair<const char*, const char*> built_ins[] = {
       {"get_patrol_status", "Read the current patrol and battery status."},
-      {"list_patrol_stops", "List the stop IDs in patrol route order."},
+      {"list_patrol_stops", "List patrol stops in route order with available waypoint details."},
       {"restart_patrol_at_stop",
        "Interrupt the running patrol and redirect it. Success means Nav2 accepted."},
       {"pause_patrol", "Pause and wait for Patrol Commander to grant external motion control."},
       {"plan_nav_route", "Check whether Nav2 can plan a path from the current pose without moving."},
       {"list_charging_docks", "List configured charging docks and their staging poses."},
       {"dock_and_charge", "Charge at a selected dock, then resume patrol or stay docked."},
-      {"set_nav_goal", "Navigate to a map pose while patrol is paused. Success means arrival."},
+      {"set_nav_goal", "Navigate to map XY or GPS coordinates while patrol is paused. Success means arrival."},
       {"resume_patrol",
        "Hand control back to Patrol Commander. Use at_stop to select a specific waypoint."},
     };
@@ -475,7 +475,8 @@ private:
     };
     const auto x = read_number("x");
     const auto y = read_number("y");
-    const auto yaw = arguments.contains("yaw_deg") ? std::optional{read_number("yaw_deg")} : std::nullopt;
+    const auto yaw = arguments.contains("yaw_map_frame_deg") ?
+      std::optional{read_number("yaw_map_frame_deg")} : std::nullopt;
     command_result_.has_target_pose = true;
     command_result_.target_x = x;
     command_result_.target_y = y;
