@@ -376,13 +376,18 @@ private:
     const auto frame = catalogue["expected_frame"].as<std::string>("map");
     double staging_offset = 0.0;
     double staging_yaw_offset = 0.0;
+    YAML::Node dock_staging_offsets;
     const auto docking_params_file = config["docking_params_file"].as<std::string>("");
     if (!gps_docking_ && (!docking_params_file.empty() || strategy_ == Strategy::Closest))
     {
       const auto settings = YAML::LoadFile(docking_params_file)
-        ["docking_server"]["ros__parameters"]["lidar_dock"];
-      staging_offset = settings["staging_x_offset"].as<double>();
-      staging_yaw_offset = settings["staging_yaw_offset"].as<double>();
+        ["docking_server"]["ros__parameters"];
+      staging_offset = settings["lidar_dock"]["staging_x_offset"].as<double>();
+      staging_yaw_offset = settings["lidar_dock"]["staging_yaw_offset"].as<double>();
+      if (const auto offsets = settings["dock_staging_x_offsets"])
+      {
+        dock_staging_offsets = offsets;
+      }
       staging_configured_ = true;
     }
 
@@ -421,12 +426,21 @@ private:
         const auto x = prior["x_map_frame_m"].as<double>();
         const auto y = prior["y_map_frame_m"].as<double>();
         const auto yaw = prior["yaw_map_frame_deg"].as<double>() * std::acos(-1.0) / 180.0;
-        if (!finite({x, y, yaw, staging_offset, staging_yaw_offset}) || frame.empty())
+        double offset = staging_offset;
+        if (dock_staging_offsets.IsMap())
+        {
+          const auto offsets = dock_staging_offsets;
+          if (const auto value = offsets[dock.id])
+          {
+            offset = value.as<double>();
+          }
+        }
+        if (!finite({x, y, yaw, offset, staging_yaw_offset}) || frame.empty())
         {
           throw std::invalid_argument("Invalid catalogue pose or staging offsets for " + dock.id);
         }
-        dock.staging_pose = pose_at(frame, x + staging_offset * std::cos(yaw),
-          y + staging_offset * std::sin(yaw), yaw + staging_yaw_offset);
+        dock.staging_pose = pose_at(frame, x + offset * std::cos(yaw),
+          y + offset * std::sin(yaw), yaw + staging_yaw_offset);
       }
       candidates_.push_back(std::move(dock));
     }
