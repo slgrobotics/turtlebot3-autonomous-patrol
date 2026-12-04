@@ -473,8 +473,8 @@ private:
       if (!std::isfinite(value)) throw std::invalid_argument(std::string(key) + " must be finite");
       return value;
     };
-    const auto x = read_number("x");
-    const auto y = read_number("y");
+    const auto x = read_number("x_map_frame_m");
+    const auto y = read_number("y_map_frame_m");
     const auto yaw = arguments.contains("yaw_map_frame_deg") ?
       std::optional{read_number("yaw_map_frame_deg")} : std::nullopt;
     command_result_.has_target_pose = true;

@@ -23,7 +23,6 @@
 #include <visualization_msgs/msg/marker_array.hpp>
 #include <nlohmann/json.hpp>
 #include <algorithm>
-#include <cmath>
 #include <mutex>
 #include <unordered_map>
 #include <thread>
@@ -57,13 +56,13 @@ Json stop_details(const NavigateToRoom& stop)
     return value ? Json(*value) : Json(nullptr);
   };
   const auto label = stop.stop_label();
-  const auto yaw = stop.saved_coordinate("yaw");
   return {
     {"label", label.empty() ? Json(nullptr) : Json(label)},
-    {"saved_xy", {{"x", coordinate("x")}, {"y", coordinate("y")}}},
+    {"saved_xy", {{"x_map_frame_m", coordinate("x_map_frame_m")}, {"y_map_frame_m", coordinate("y_map_frame_m")}}},
     {"latitude", coordinate("latitude")},
     {"longitude", coordinate("longitude")},
-    {"yaw_map_frame_deg", yaw ? Json(*yaw * 180.0 / std::acos(-1.0)) : Json(nullptr)},
+    {"yaw_map_frame_deg", coordinate("yaw_map_frame_deg")},
+    {"yaw_true_north_deg", coordinate("yaw_true_north_deg")},
     {"goal_xy", nullptr},
     {"diagnostic", "Waiting for first waypoint refresh"},
   };
@@ -88,8 +87,11 @@ void append_stop_markers(
   details = stop_details(stop);
   try
   {
-    marker.pose.position = stop.resolve_stop();
-    details["goal_xy"] = {{"x", marker.pose.position.x}, {"y", marker.pose.position.y}};
+    const auto goal = stop.resolve_stop();
+    marker.pose.position = goal.position;
+    details["yaw_map_frame_deg"] = goal.yaw_map_frame_deg ? Json(*goal.yaw_map_frame_deg) : Json(nullptr);
+    details["yaw_true_north_deg"] = goal.yaw_true_north_deg ? Json(*goal.yaw_true_north_deg) : Json(nullptr);
+    details["goal_xy"] = {{"x_map_frame_m", marker.pose.position.x}, {"y_map_frame_m", marker.pose.position.y}};
     details["diagnostic"] = "";
     marker.pose.position.z = 0.12;
     last_error.clear();
@@ -201,10 +203,16 @@ int main(int argc, char** argv)
   auto blackboard = BT::Blackboard::create();
   blackboard->set("node", node);
 
-  rcl_interfaces::msg::ParameterDescriptor gps_mode;
-  gps_mode.description = "Resolve patrol stop positions from latitude and longitude using /fromLL";
-  gps_mode.read_only = true;
-  const bool ignore_local_xy = node->declare_parameter<bool>("ignore_local_xy", false, gps_mode);
+  rcl_interfaces::msg::ParameterDescriptor mode_descriptor;
+  mode_descriptor.description = "Patrol coordinate mode: gps for latitude and longitude, xy for map positions";
+  mode_descriptor.read_only = true;
+  const auto coordinate_mode = node->declare_parameter<std::string>("coordinate_mode", "xy", mode_descriptor);
+  if (coordinate_mode != "gps" && coordinate_mode != "xy")
+  {
+    RCLCPP_FATAL(node->get_logger(), "coordinate_mode must be 'gps' or 'xy', got '%s'",
+      coordinate_mode.c_str());
+    return 1;
+  }
 
   // load the patrol tree from XML
   std::string xml_path =
@@ -315,7 +323,7 @@ int main(int argc, char** argv)
     }
     auto snapshot = Json{
       {"stop_ids", stop_ids}, {"stops", std::move(details)}, {"diagnostic", diagnostic},
-      {"frame_id", "map"}, {"coordinate_mode", ignore_local_xy ? "gps" : "xy"}
+      {"frame_id", "map"}, {"coordinate_mode", coordinate_mode}
     }.dump();
     std::lock_guard<std::mutex> lock(stop_snapshot_mutex);
     stop_snapshot = std::move(snapshot);

@@ -9,6 +9,8 @@ find_package(std_msgs REQUIRED)
 find_package(sensor_msgs REQUIRED)
 find_package(nav2_msgs REQUIRED)
 find_package(geometry_msgs REQUIRED)
+find_package(PkgConfig REQUIRED)
+pkg_check_modules(GeographicLib REQUIRED IMPORTED_TARGET geographiclib)
 # robot_localization exports Boost, which provides its own CMake config.
 cmake_policy(PUSH)
 if(POLICY CMP0167)
@@ -52,6 +54,7 @@ target_link_libraries(patrol_bt_nodes PRIVATE
   nav2_msgs::nav2_msgs__rosidl_typesupport_cpp
   geometry_msgs::geometry_msgs__rosidl_typesupport_cpp
   robot_localization::robot_localization__rosidl_typesupport_cpp
+  PkgConfig::GeographicLib
   tf2::tf2
   tf2_ros::tf2_ros
   ament_index_cpp::ament_index_cpp
@@ -75,6 +78,7 @@ target_link_libraries(patrol_commander PRIVATE
   nav2_msgs::nav2_msgs__rosidl_typesupport_cpp
   geometry_msgs::geometry_msgs__rosidl_typesupport_cpp
   robot_localization::robot_localization__rosidl_typesupport_cpp
+  PkgConfig::GeographicLib
   visualization_msgs::visualization_msgs__rosidl_typesupport_cpp
   tf2::tf2
   tf2_ros::tf2_ros

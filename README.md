@@ -120,7 +120,7 @@ The route has six stops with the same structure. This excerpt shows the first st
               <Inverter>
                 <DetectObject target="box" object_pose="{object_pose}"/>
               </Inverter>
-              <NavigateToRoom x="0.6471121311187744" y="2.7072768211364746"
+              <NavigateToRoom x_map_frame_m="0.6471121311187744" y_map_frame_m="2.7072768211364746"
                               label="Stop 1 (southwest room)"/>
             </ReactiveSequence>
             <ForceSuccess>
@@ -214,24 +214,31 @@ Enable GPS waypoint mode in the Patrol Commander startup parameters.
 ```yaml
 patrol_commander:
   ros__parameters:
-    ignore_local_xy: true
+    coordinate_mode: "gps"
 ```
 
 In this mode, each `NavigateToRoom` patrol stop requires `latitude` and
-`longitude` in decimal degrees. Stored `x` and `y` are ignored and may be
-omitted. For example, this is the first waypoint from Dragger's simulated patrol.
+`longitude` in decimal degrees. Stored `x_map_frame_m` and `y_map_frame_m`
+are ignored and may be omitted. For example, this is the first waypoint from Dragger's simulated patrol.
 
 ```xml
 <NavigateToRoom label="Stop 1" latitude="33.1998772955"
-                longitude="-86.2997815670" yaw="1.470520"/>
+                longitude="-86.2997815670" yaw_true_north_deg="1.562085"
+                yaw_map_frame_deg="84.2545896896"/>
 ```
 
-Patrol Commander calls `/fromLL` when it starts or retries a stop. It uses the
-resulting XY for that Nav2 goal. If the GPS inputs are invalid or conversion
-fails, the commander logs which stop failed and sends no goal for that attempt.
-The default setting, `ignore_local_xy: false`, uses the saved map-frame `x` and
-`y`. Stop yaw is expressed in map-frame radians in either mode. Explicit
-map-frame navigation goals and docking poses use their own coordinates.
+Patrol Commander calls `/fromLL` before sending a GPS stop to Nav2. If the
+service is unavailable or returns an unusable result, PACOM waits at that
+stop, retries the conversion, and logs periodic warnings. Invalid inputs in
+the selected mode are reported as a stop failure.
+
+GPS mode reads `latitude`, `longitude`, and optional `yaw_true_north_deg`
+(clockwise from true north). PACOM resolves them into the current map frame at
+each visit. The default setting, `coordinate_mode: "xy"`, reads
+`x_map_frame_m`, `y_map_frame_m`, and optional `yaw_map_frame_deg`
+(counterclockwise from map +X). Both sets can be stored in the same stop for
+testing either mode. PACOM reads the selected set when building the goal.
+Explicit navigation goals and docking poses use their own coordinates.
 
 ### View the route in RViz
 
@@ -416,12 +423,17 @@ from Seggy's four-rooms simulation:
   and status queries leave it intact. The two timestamps use wall-clock
   Unix time in ROS `sec` and `nanosec` fields.
 - `list_patrol_stops` returns `stop_ids` and a flat `stops` array in route order.
-  Each navigation waypoint has its own row with a `stop_id`, label, saved XY,
-  latitude and longitude in degrees, and resolved goal XY from the latest
-  marker sweep. The heading fields are `yaw_map_frame_deg` counterclockwise
+  Each navigation waypoint has its own row. The label, `saved_xy`, latitude,
+  and longitude come from the waypoint attributes in the behavior tree XML
+  that PACOM loads at startup. PACOM leaves those values as authored when
+  the robot visits a stop. The `goal_xy` field reports the map target from the
+  latest marker sweep. In GPS mode PACOM resolves it through `/fromLL`. In XY
+  mode it comes from `saved_xy`. Both XY objects use `x_map_frame_m` and
+  `y_map_frame_m`. The heading fields are `yaw_map_frame_deg` counterclockwise
   from map +X and `yaw_true_north_deg` clockwise from true north. The latter
-  uses `/toLL` at the resolved goal. Missing values are `null`. If a conversion
-  fails, the row reports a goal or heading diagnostic.
+  is reported as configured when selected for the goal. For a map-frame heading, MCP
+  derives the true bearing using `/toLL` at the resolved goal. Missing values
+  are `null`. If a conversion fails, the row reports a diagnostic.
 
 - `restart_patrol_at_stop` takes a stop ID and calls `/patrol/restart_at_stop`.
   It forwards action stages as MCP progress notifications when requested by
@@ -431,8 +443,8 @@ from Seggy's four-rooms simulation:
   cancellation. This tool can cause the robot to move.
 
 - `plan_nav_route` asks Nav2 to plan from the robot's current pose without
-  commanding movement. Pass either map `x` and `y` in meters or `latitude` and
-  `longitude` in decimal degrees. Use at most one heading input.
+  commanding movement. Pass either `x_map_frame_m` and `y_map_frame_m` in
+  meters or `latitude` and `longitude` in decimal degrees. Use at most one heading input.
   `yaw_map_frame_deg` is counterclockwise from map +X. `yaw_true_north_deg`
   is clockwise from true north. With neither, Nav2 uses the current map heading.
   GPS targets use `/fromLL`. A true-north heading for a map XY target also uses
@@ -448,8 +460,9 @@ from Seggy's four-rooms simulation:
   and owns the Nav2 goal. Low battery can interrupt the move. The route stays
   paused until a `resume_patrol` call.
 
-- `list_charging_docks` returns the configured dock IDs, map staging poses,
-  retry limits, and default charge target.
+- `list_charging_docks` returns the configured dock IDs, staging poses, retry
+  limits, and default charge target. Map staging poses use `x_map_frame_m`
+  and `y_map_frame_m`.
 - `dock_and_charge` requires a `dock_id`. It pauses the route when it takes
   control and uses that dock's configured retries. Set `target_percent` to
   override the configured target or `timeout_s` to override the 30-minute
@@ -559,7 +572,7 @@ Use [`RunPatrolTask`](https://github.com/slgrobotics/turtlebot3-autonomous-patro
 
 ```xml
 <Sequence>
-  <NavigateToRoom x="2.814" y="-4.647" label="South yard"/>
+  <NavigateToRoom x_map_frame_m="2.814" y_map_frame_m="-4.647" label="South yard"/>
   <ForceSuccess>
     <RunPatrolTask stop="south_yard"/>
   </ForceSuccess>

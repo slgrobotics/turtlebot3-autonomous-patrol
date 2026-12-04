@@ -240,7 +240,9 @@ private:
   {
     bool preparing = false;
     (void)config().blackboard->get("patrol_preparation_running", preparing);
-    if (preparing)
+    bool waiting_for_conversion = false;
+    (void)config().blackboard->get("patrol_waiting_for_coordinate_conversion", waiting_for_conversion);
+    if (preparing || waiting_for_conversion)
     {
       departure_deadline_ = Clock::now() + std::chrono::seconds(30);
     }

@@ -14,9 +14,11 @@
 #include <mutex>
 #include <optional>
 #include <sstream>
+#include <stdexcept>
 #include <string>
 #include <utility>
 
+#include <GeographicLib/Geodesic.hpp>
 #include <behaviortree_cpp/action_node.h>
 #include <rclcpp/rclcpp.hpp>
 #include <rclcpp_action/rclcpp_action.hpp>
@@ -32,6 +34,14 @@
 
 class NavigateToRoom : public BT::StatefulActionNode
 {
+  using Clock = std::chrono::steady_clock;
+
+  class ConversionUnavailable : public std::runtime_error
+  {
+  public:
+    using std::runtime_error::runtime_error;
+  };
+
   struct ArrivalTransforms
   {
     explicit ArrivalTransforms(rclcpp::Node& node)
@@ -45,6 +55,14 @@ class NavigateToRoom : public BT::StatefulActionNode
 public:
   using NavigateToPose = nav2_msgs::action::NavigateToPose;
   using FromLL = robot_localization::srv::FromLL;
+
+  struct StopGoal
+  {
+    geometry_msgs::msg::Point position;
+    std::optional<geographic_msgs::msg::GeoPoint> geographic_position;
+    std::optional<double> yaw_map_frame_deg;
+    std::optional<double> yaw_true_north_deg;
+  };
   using GoalHandle = rclcpp_action::ClientGoalHandle<NavigateToPose>;
 
 private:
@@ -74,12 +92,14 @@ public:
 
   static BT::PortsList providedPorts()
   {
+    // Defer numeric parsing until the selected mode reads its ports.
     return {
-      BT::InputPort<double>("x", "X coordinate in map frame"),
-      BT::InputPort<double>("y", "Y coordinate in map frame"),
-      BT::InputPort<double>("yaw", "Heading in map-frame radians from +X"),
-      BT::InputPort<double>("latitude", "Recorded GPS latitude in decimal degrees"),
-      BT::InputPort<double>("longitude", "Recorded GPS longitude in decimal degrees"),
+      BT::InputPort("x_map_frame_m", "X coordinate in the map frame in meters"),
+      BT::InputPort("y_map_frame_m", "Y coordinate in the map frame in meters"),
+      BT::InputPort("yaw_map_frame_deg", "Degrees counterclockwise from map +X"),
+      BT::InputPort("yaw_true_north_deg", "Degrees clockwise from true north"),
+      BT::InputPort("latitude", "Recorded GPS latitude in decimal degrees"),
+      BT::InputPort("longitude", "Recorded GPS longitude in decimal degrees"),
       BT::InputPort<std::string>("label", "Name used in navigation logs and RViz")
     };
   }
@@ -100,56 +120,63 @@ public:
     return std::nullopt;
   }
 
-  geometry_msgs::msg::Point resolve_stop()
+  StopGoal resolve_stop()
   {
-    bool gps_mode = false;
-    node_->get_parameter("ignore_local_xy", gps_mode);
+    std::string coordinate_mode = "xy";
+    node_->get_parameter("coordinate_mode", coordinate_mode);
+    StopGoal goal;
+    if (coordinate_mode == "xy")
+    {
+      const auto x = optional_coordinate("x_map_frame_m");
+      const auto y = optional_coordinate("y_map_frame_m");
+      if (!x || !y)
+      {
+        throw BT::RuntimeError("missing required input [x_map_frame_m] or [y_map_frame_m]");
+      }
+      goal.position.x = *x;
+      goal.position.y = *y;
+      goal.yaw_map_frame_deg = optional_coordinate("yaw_map_frame_deg");
+      return goal;
+    }
+
     const auto latitude = optional_coordinate("latitude");
     const auto longitude = optional_coordinate("longitude");
-    if (latitude.has_value() != longitude.has_value() ||
-      (latitude && (std::abs(*latitude) > 90.0 || std::abs(*longitude) > 180.0)))
+    if (!latitude || !longitude)
     {
-      throw BT::RuntimeError("latitude and longitude must be supplied together and within range");
+      throw BT::RuntimeError("coordinate_mode gps requires latitude and longitude");
     }
-
-    if (!gps_mode)
+    if (std::abs(*latitude) > 90.0 || std::abs(*longitude) > 180.0)
     {
-      geometry_msgs::msg::Point point;
-      if (!getInput<double>("x", point.x) || !getInput<double>("y", point.y))
+      throw BT::RuntimeError("latitude and longitude must be within range");
+    }
+    auto& geographic = goal.geographic_position.emplace();
+    geographic.latitude = *latitude;
+    geographic.longitude = *longitude;
+    goal.yaw_true_north_deg = optional_coordinate("yaw_true_north_deg");
+    goal.position = to_map(geographic);
+
+    // A failed FromLL callback can return a default point. Confirm a legitimate
+    // map origin with a nearby geographic point before using it as a goal.
+    if (goal.yaw_true_north_deg || (goal.position.x == 0.0 && goal.position.y == 0.0))
+    {
+      auto ahead = geographic;
+      GeographicLib::Geodesic::WGS84().Direct(
+        geographic.latitude, geographic.longitude, goal.yaw_true_north_deg.value_or(90.0), 1.0,
+        ahead.latitude, ahead.longitude);
+      const auto reference = to_map(ahead);
+      const auto dx = reference.x - goal.position.x;
+      const auto dy = reference.y - goal.position.y;
+      const auto baseline = std::hypot(dx, dy);
+      if (!(baseline >= 0.1 && baseline <= 10.0))
       {
-        throw BT::RuntimeError("missing required input [x] or [y]");
+        throw ConversionUnavailable("/fromLL returned inconsistent positions for a one-meter offset");
       }
-      return point;
+      if (goal.yaw_true_north_deg)
+      {
+        goal.yaw_map_frame_deg = std::atan2(dy, dx) * 180.0 / std::acos(-1.0);
+      }
     }
-    if (!latitude)
-    {
-      throw BT::RuntimeError("ignore_local_xy requires latitude and longitude");
-    }
-    if (!from_ll_)
-    {
-      from_ll_ = node_->create_client<FromLL>("/fromLL");
-    }
-    if (!from_ll_->service_is_ready())
-    {
-      throw BT::RuntimeError("/fromLL service unavailable");
-    }
-
-    auto request = std::make_shared<FromLL::Request>();
-    request->ll_point.latitude = *latitude;
-    request->ll_point.longitude = *longitude;
-    // The ROS executor spins separately from the patrol tree.
-    auto result = from_ll_->async_send_request(request);
-    if (result.wait_for(std::chrono::milliseconds(500)) != std::future_status::ready)
-    {
-      from_ll_->remove_pending_request(result);
-      throw BT::RuntimeError("/fromLL did not resolve the stop within 500 ms");
-    }
-    const auto point = result.get()->map_point;
-    if (!std::isfinite(point.x) || !std::isfinite(point.y))
-    {
-      throw BT::RuntimeError("/fromLL returned invalid map coordinates");
-    }
-    return point;
+    return goal;
   }
 
   BT::NodeStatus onStart() override
@@ -161,32 +188,17 @@ public:
       label_ = "patrol stop";
     }
     config().blackboard->set("patrol_active_stop_label", label_);
-    try
-    {
-      const auto point = resolve_stop();
-      goal_x_ = point.x;
-      goal_y_ = point.y;
-      goal_yaw_ = optional_coordinate("yaw");
-      latitude_ = optional_coordinate("latitude");
-      longitude_ = optional_coordinate("longitude");
-    }
-    catch (const std::exception& error)
-    {
-      BTLogger::log("NavigateToRoom: " + label_ + ": " + error.what());
-      return BT::NodeStatus::FAILURE;
-    }
-    preparing_ = true;
+    resolving_stop_ = true;
+    next_conversion_attempt_ = Clock::now();
+    next_conversion_warning_ = next_conversion_attempt_;
     return onRunning();
   }
 
   BT::NodeStatus start_on_demand(double x, double y, std::optional<double> yaw_deg)
   {
     on_demand_ = true;
-    goal_x_ = x;
-    goal_y_ = y;
-    goal_yaw_ = yaw_deg ? std::optional<double>(*yaw_deg * std::acos(-1.0) / 180.0) : std::nullopt;
-    latitude_.reset();
-    longitude_.reset();
+    set_goal_pose(x, y, yaw_deg);
+    active_gps_.reset();
     label_ = "on-demand goal";
     preparing_ = true;
     return onRunning();
@@ -203,6 +215,48 @@ public:
   }
 
 private:
+  void set_goal_pose(double x, double y, std::optional<double> yaw_map_frame_deg)
+  {
+    goal_x_ = x;
+    goal_y_ = y;
+    goal_yaw_ = yaw_map_frame_deg ?
+      std::optional<double>(*yaw_map_frame_deg * (std::acos(-1.0) / 180.0)) : std::nullopt;
+  }
+
+  geometry_msgs::msg::Point to_map(const geographic_msgs::msg::GeoPoint& geographic)
+  {
+    try
+    {
+      if (!from_ll_)
+      {
+        from_ll_ = node_->create_client<FromLL>("/fromLL");
+      }
+      if (!from_ll_->service_is_ready())
+      {
+        throw ConversionUnavailable("/fromLL service unavailable");
+      }
+      auto request = std::make_shared<FromLL::Request>();
+      request->ll_point = geographic;
+      // The ROS executor spins separately from the patrol tree.
+      auto result = from_ll_->async_send_request(request);
+      if (result.wait_for(std::chrono::milliseconds(500)) != std::future_status::ready)
+      {
+        from_ll_->remove_pending_request(result);
+        throw ConversionUnavailable("/fromLL did not respond within 500 ms");
+      }
+      const auto point = result.get()->map_point;
+      if (!std::isfinite(point.x) || !std::isfinite(point.y))
+      {
+        throw ConversionUnavailable("/fromLL returned invalid map coordinates");
+      }
+      return point;
+    }
+    catch (const rclcpp::exceptions::RCLError& error)
+    {
+      throw ConversionUnavailable(std::string("/fromLL request failed: ") + error.what());
+    }
+  }
+
   std::optional<double> optional_coordinate(const char* port) const
   {
     if (config().input_ports.count(port) == 0)
@@ -279,6 +333,46 @@ private:
 public:
   BT::NodeStatus onRunning() override
   {
+    if (resolving_stop_)
+    {
+      const auto now = Clock::now();
+      if (now < next_conversion_attempt_)
+      {
+        return BT::NodeStatus::RUNNING;
+      }
+      try
+      {
+        const auto goal = resolve_stop();
+        set_goal_pose(goal.position.x, goal.position.y, goal.yaw_map_frame_deg);
+        active_gps_ = goal.geographic_position;
+      }
+      catch (const ConversionUnavailable& error)
+      {
+        const auto retry_time = Clock::now();
+        next_conversion_attempt_ = retry_time + std::chrono::seconds(1);
+        config().blackboard->set("patrol_waiting_for_coordinate_conversion", true);
+        if (retry_time >= next_conversion_warning_)
+        {
+          RCLCPP_WARN(node_->get_logger(), "%s is waiting for coordinate conversion: %s",
+            label_.c_str(), error.what());
+          BTLogger::log("NavigateToRoom: " + label_ + " is waiting for coordinate conversion: " +
+            error.what(), false);
+          next_conversion_warning_ = retry_time + std::chrono::seconds(5);
+        }
+        return BT::NodeStatus::RUNNING;
+      }
+      catch (const std::exception& error)
+      {
+        resolving_stop_ = false;
+        config().blackboard->set("patrol_waiting_for_coordinate_conversion", false);
+        BTLogger::log("NavigateToRoom: " + label_ + ": " + error.what());
+        return BT::NodeStatus::FAILURE;
+      }
+      resolving_stop_ = false;
+      config().blackboard->set("patrol_waiting_for_coordinate_conversion", false);
+      preparing_ = true;
+    }
+
     if (preparing_)
     {
       if (!preparation_.ready())
@@ -351,6 +445,11 @@ public:
   // tree preempted us (e.g. object detected mid-drive) — cancel the Nav2 goal
   void onHalted() override
   {
+    if (resolving_stop_)
+    {
+      resolving_stop_ = false;
+      config().blackboard->set("patrol_waiting_for_coordinate_conversion", false);
+    }
     preparation_.halt();
     navigation_->cancel(action_client_, goal_future_, goal_handle_, result_future_);
     if (rclcpp::ok())
@@ -378,10 +477,10 @@ private:
     {
       message << ", yaw=" << *goal_yaw_ << " rad";
     }
-    if (latitude_ && longitude_)
+    if (active_gps_)
     {
       message << std::setprecision(7) << " | recorded GPS=("
-              << *latitude_ << ", " << *longitude_ << ") deg";
+              << active_gps_->latitude << ", " << active_gps_->longitude << ") deg";
     }
   }
 
@@ -449,10 +548,12 @@ private:
   std::shared_ptr<PatrolNavigation> navigation_;
   MotionPreparation preparation_;
   bool preparing_{false};
+  bool resolving_stop_{false};
+  Clock::time_point next_conversion_attempt_;
+  Clock::time_point next_conversion_warning_;
   bool on_demand_{false};
   std::optional<double> goal_yaw_;
-  std::optional<double> latitude_;
-  std::optional<double> longitude_;
+  std::optional<geographic_msgs::msg::GeoPoint> active_gps_;
   rclcpp::Node::SharedPtr node_;
   rclcpp::Client<FromLL>::SharedPtr from_ll_;
   rclcpp_action::Client<NavigateToPose>::SharedPtr action_client_;

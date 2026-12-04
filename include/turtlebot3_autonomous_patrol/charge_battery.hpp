@@ -122,8 +122,11 @@ public:
       nlohmann::json staging;
       if (staging_configured_)
       {
-        staging = {{"frame_id", pose.header.frame_id}, {"x", pose.pose.position.x},
-                   {"y", pose.pose.position.y}, {"yaw_deg",
+        const bool in_map = pose.header.frame_id == "map";
+        staging = {{"frame_id", pose.header.frame_id},
+                   {in_map ? "x_map_frame_m" : "x", pose.pose.position.x},
+                   {in_map ? "y_map_frame_m" : "y", pose.pose.position.y},
+                   {"yaw_deg",
           2 * std::atan2(pose.pose.orientation.z, pose.pose.orientation.w) * 180 / std::acos(-1.0)}};
       }
       docks.push_back({{"dock_id", dock.id}, {"max_dock_retries", dock.max_retries},

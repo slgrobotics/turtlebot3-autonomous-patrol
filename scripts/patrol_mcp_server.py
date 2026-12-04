@@ -70,7 +70,11 @@ def describe_last_command(command):
         if command[key]:
             result[key] = command[key]
     if command['has_target_pose']:
-        result['target_pose'] = {'frame_id': 'map', 'x': command['target_x'], 'y': command['target_y']}
+        result['target_pose'] = {
+            'frame_id': 'map',
+            'x_map_frame_m': command['target_x'],
+            'y_map_frame_m': command['target_y'],
+        }
         if command['has_target_yaw']:
             result['target_pose']['yaw_map_frame_deg'] = command['target_yaw_deg']
     return result
@@ -171,8 +175,8 @@ EXTERNAL_FINISHED = {
 }
 
 NAV_POSE = {
-    'x': {'type': 'number', 'description': 'Map X coordinate in meters.'},
-    'y': {'type': 'number', 'description': 'Map Y coordinate in meters.'},
+    'x_map_frame_m': {'type': 'number', 'description': 'Map X coordinate in meters.'},
+    'y_map_frame_m': {'type': 'number', 'description': 'Map Y coordinate in meters.'},
     'latitude': {'type': 'number', 'minimum': -90, 'maximum': 90,
                  'description': 'Latitude in decimal degrees.'},
     'longitude': {'type': 'number', 'minimum': -180, 'maximum': 180,
@@ -188,10 +192,10 @@ def nav_input_schema(**extra):
     return {
         **input_schema({**NAV_POSE, **extra}),
         'oneOf': [
-            {'required': ['x', 'y'], 'not': {'anyOf': [
+            {'required': ['x_map_frame_m', 'y_map_frame_m'], 'not': {'anyOf': [
                 {'required': ['latitude']}, {'required': ['longitude']}]}},
             {'required': ['latitude', 'longitude'], 'not': {'anyOf': [
-                {'required': ['x']}, {'required': ['y']}]}},
+                {'required': ['x_map_frame_m']}, {'required': ['y_map_frame_m']}]}},
         ],
         'not': {'required': ['yaw_map_frame_deg', 'yaw_true_north_deg']},
     }
@@ -314,17 +318,20 @@ async def geographic_point(bridge, x, y):
 
 
 async def add_true_north_yaw(bridge, stop):
+    if stop.get('yaw_true_north_deg') is not None:
+        return
     stop['yaw_true_north_deg'] = None
     goal = stop.get('goal_xy')
     heading = stop.get('yaw_map_frame_deg')
     if goal is None or heading is None:
         return
 
+    x, y = goal['x_map_frame_m'], goal['y_map_frame_m']
     yaw = math.radians(heading)
     try:
         origin, ahead = await asyncio.gather(
-            geographic_point(bridge, goal['x'], goal['y']),
-            geographic_point(bridge, goal['x'] + math.cos(yaw), goal['y'] + math.sin(yaw)))
+            geographic_point(bridge, x, y),
+            geographic_point(bridge, x + math.cos(yaw), y + math.sin(yaw)))
         bearing = Geodesic.WGS84.Inverse(origin.latitude, origin.longitude,
                                         ahead.latitude, ahead.longitude)
         if not 0.1 <= bearing['s12'] <= 10.0:
@@ -345,11 +352,11 @@ async def nav_arguments(bridge, arguments):
     if gps_target:
         latitude, longitude = coordinates['latitude'], coordinates['longitude']
         origin = await map_point(bridge, latitude, longitude)
-        pose = {'x': origin.x, 'y': origin.y}
+        pose = {'x_map_frame_m': origin.x, 'y_map_frame_m': origin.y}
     else:
-        pose = {key: coordinates[key] for key in ('x', 'y')}
+        pose = {key: coordinates[key] for key in ('x_map_frame_m', 'y_map_frame_m')}
         if true_yaw is not None:
-            location = await geographic_point(bridge, pose['x'], pose['y'])
+            location = await geographic_point(bridge, pose['x_map_frame_m'], pose['y_map_frame_m'])
             latitude, longitude, altitude = location.latitude, location.longitude, location.altitude
             origin = await map_point(bridge, latitude, longitude, altitude)
 
@@ -379,8 +386,8 @@ async def plan_nav_route(bridge, arguments):
 
     target = PoseStamped()
     target.header.frame_id = 'map'
-    target.pose.position.x = pose['x']
-    target.pose.position.y = pose['y']
+    target.pose.position.x = pose['x_map_frame_m']
+    target.pose.position.y = pose['y_map_frame_m']
     if 'yaw_map_frame_deg' in pose:
         half_yaw = math.radians(pose['yaw_map_frame_deg']) / 2
         target.pose.orientation.z = math.sin(half_yaw)

@@ -33,7 +33,7 @@
                 <Inverter>
                   <DetectObject target="box" object_pose="{object_pose}"/>
                 </Inverter>
-                <NavigateToRoom x="1.0" y="0.5"/>
+                <NavigateToRoom x_map_frame_m="1.0" y_map_frame_m="0.5"/>
               </ReactiveSequence>
               <ApproachObject target_pose="{object_pose}"/>
               <Sequence>
@@ -52,7 +52,7 @@
                 <Inverter>
                   <DetectObject target="box" object_pose="{object_pose}"/>
                 </Inverter>
-                <NavigateToRoom x="5.0" y="0.5"/>
+                <NavigateToRoom x_map_frame_m="5.0" y_map_frame_m="0.5"/>
               </ReactiveSequence>
               <ApproachObject target_pose="{object_pose}"/>
               <Sequence>
@@ -71,7 +71,7 @@
                 <Inverter>
                   <DetectObject target="box" object_pose="{object_pose}"/>
                 </Inverter>
-                <NavigateToRoom x="5.0" y="-3.5"/>
+                <NavigateToRoom x_map_frame_m="5.0" y_map_frame_m="-3.5"/>
               </ReactiveSequence>
               <ApproachObject target_pose="{object_pose}"/>
               <Sequence>
@@ -90,7 +90,7 @@
                 <Inverter>
                   <DetectObject target="box" object_pose="{object_pose}"/>
                 </Inverter>
-                <NavigateToRoom x="1.0" y="-3.5"/>
+                <NavigateToRoom x_map_frame_m="1.0" y_map_frame_m="-3.5"/>
               </ReactiveSequence>
               <ApproachObject target_pose="{object_pose}"/>
               <Sequence>
@@ -118,8 +118,10 @@
       <input_port name="target_pose"/>
     </Action>
     <Action ID="NavigateToRoom">
-      <input_port name="x"/>
-      <input_port name="y"/>
+      <input_port name="x_map_frame_m"/>
+      <input_port name="y_map_frame_m"/>
+      <input_port name="yaw_map_frame_deg"/>
+      <input_port name="yaw_true_north_deg"/>
     </Action>
     <Action ID="RecoveryRotate"/>
     <Action ID="WaitAndRetry"/>
