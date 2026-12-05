@@ -2,12 +2,14 @@ Back to [Main Project Home](https://github.com/slgrobotics/articubot_one/wiki)
 
 -----------------------
 
-# TurtleBot3 Autonomous Patrol
+# Patrol Commander
 
 **Contents:**
 
 - [What is this package for?](#what-is-this-package-for)
 - [Try it in simulation](#try-it-in-simulation)
+  - [Seggy indoors](#seggy-indoors)
+  - [Dragger outdoors](#dragger-outdoors)
 - [Use it on your robot](#use-it-on-your-robot)
 - [Control the patrol](#control-the-patrol)
 - [Run outdoors with GPS](#run-outdoors-with-gps)
@@ -25,43 +27,74 @@ check four rooms, announce when it reaches each room, and go to a charger
 when its battery is low. After charging, it can return to the stop it was
 working on.
 
-Patrol Commander, or **PACOM**, runs that routine. You can ask it to go back
+Patrol Commander runs that routine. You can ask it to go back
 to a named stop, pause the route, or go to a charging dock. It remembers the
 patrol while it handles your request.
 
 ## Try it in simulation
 
-The four-room demo uses ROS 2 Lyrical, Gazebo Jetty, Nav2, and the TurtleBot3
-simulation packages. With this repository in `~/robot_ws/src`, build it from
-the workspace root.
+The examples use a built ROS 2 Lyrical workspace with Nav2, Gazebo Jetty,
+and the Articubot robot packages. Follow the workspace setup in the project
+guide before launching either robot.
+[Workspace setup](https://github.com/slgrobotics/articubot_one/blob/lyrical/README_patrol.md)
+
+### Seggy indoors
+
+Seggy patrols named stops in the Four Rooms world. AMCL localizes it on a
+saved map, and the patrol tree gives each stop a map position.
+
+In the first terminal, start Seggy, Nav2, and the Four Rooms docking stack.
 
 ```bash
-source /opt/ros/lyrical/setup.bash
 cd ~/robot_ws
-rosdep install --from-paths src/turtlebot3-autonomous-patrol --ignore-src -r -y
-colcon build --packages-select turtlebot3_autonomous_patrol
 source install/setup.bash
+ros2 launch articubot_one seggy.launch.py \
+  use_sim_time:=true localizer_type:=amcl enable_docking:=true \
+  robot_world:=four_rooms \
+  map:="$HOME/robot_ws/src/articubot_one/assets/maps/four_rooms.yaml" \
+  docking_catalogue:="$HOME/robot_ws/src/articubot_one/robots/seggy/config/docking_four_rooms_sim.yaml"
 ```
 
-Open three terminals. Source `~/robot_ws/install/setup.bash` in each one.
+In RViz, set the fixed frame to `map`. Use **2D Pose Estimate** near Seggy's
+spawn point at `(0, 0)`, facing about 19° north of east. After localization
+settles, start Patrol Commander in a second terminal.
 
 ```bash
-# Terminal 1 — Gazebo
-export TURTLEBOT3_MODEL=waffle
-ros2 launch turtlebot3_autonomous_patrol four_rooms_launch.py
-
-# Terminal 2 — mock battery for this demo
-ros2 topic pub /battery/battery_state sensor_msgs/msg/BatteryState \
-  "{present: true, percentage: 0.80}" --rate 1
-
-# Terminal 3 — Nav2 and Patrol Commander
-ros2 launch turtlebot3_autonomous_patrol nav_launch.py
+cd ~/robot_ws
+source install/setup.bash
+ros2 run turtlebot3_autonomous_patrol patrol_commander --ros-args \
+  --params-file src/articubot_one/robots/seggy/config/patrol_sim.yaml
 ```
 
-The demo starts the route automatically. Use `ros2 topic echo /bt_log` in
-another sourced terminal to watch it run. The demo uses a mock battery.
-For a simulation with GPS waypoints and docking, try the Dragger profile.
-[Dragger SIM instructions](https://github.com/slgrobotics/articubot_one/blob/lyrical/robots/dragger/README.md#gps-patrol-with-an-empty-map)
+The route starts automatically. In another sourced terminal, run
+`ros2 topic echo /bt_log` to watch arrivals, tasks, and charging.
+[Seggy simulation guide](https://github.com/slgrobotics/articubot_one/blob/lyrical/README_patrol.md#start-seggy-with-the-saved-map)
+
+### Dragger outdoors
+
+Dragger patrols four geographic stops in Test Patrol World. Start the
+simulation and Nav2 in the first terminal.
+
+```bash
+cd ~/robot_ws
+source install/setup.bash
+ros2 launch articubot_one dragger.launch.py \
+  use_sim_time:=true enable_docking:=true wifi_version:=off \
+  robot_world:=test_patrol_world \
+  docking_catalogue:="$HOME/robot_ws/src/articubot_one/robots/dragger/config/docking_test_world_sim.yaml"
+```
+
+Once navigation is ready, start Patrol Commander in a second terminal.
+
+```bash
+cd ~/robot_ws
+source install/setup.bash
+ros2 run turtlebot3_autonomous_patrol patrol_commander --ros-args \
+  --params-file src/articubot_one/robots/dragger/config/patrol_sim.yaml
+```
+
+Use RViz to see the projected stops and `/bt_log` to follow the route.
+[Dragger simulation guide](https://github.com/slgrobotics/articubot_one/blob/lyrical/robots/dragger/README.md#gps-patrol-with-an-empty-map)
 
 ## Use it on your robot
 
@@ -70,10 +103,10 @@ For a simulation with GPS waypoints and docking, try the Dragger profile.
 2. Make a patrol behavior tree. This is an XML file that describes the route
    and what to do at each stop. Give each stop an ID in `PatrolRoute` and a
    target in `NavigateToRoom`.
-3. Make a PACOM parameter file. Set `bt_xml_path` to the tree. Set
+3. Make a Patrol Commander parameter file. Set `bt_xml_path` to the tree. Set
    `use_sim_time` to match your robot or simulator. Add `patrol_tasks_file`
    for stop tasks and `patrol_docks_file` for automatic charging.
-4. Start PACOM from a sourced workspace. The route starts automatically.
+4. Start Patrol Commander from a sourced workspace. The route starts automatically.
    Relative paths inside the config are resolved from the working directory.
 
 ```bash
@@ -88,18 +121,18 @@ Use the Dragger files as a complete example.
 
 ## Control the patrol
 
-**PACOM owns the mission. Nav2 handles the driving.** A request such as
-“restart at the loading door” tells PACOM what to do with the route. PACOM
-handles the handoff from the current goal and sends the next goal to Nav2.
+**Patrol Commander owns the mission. Nav2 handles the driving.** A request
+such as “restart at the loading door” tells Patrol Commander what to do with
+the route. It handles the handoff from the current goal and sends the next goal to Nav2.
 Nav2 plans the path, drives around obstacles, and handles the docking approach.
 This division gives a person, script, or AI client the same patrol-level
 controls.
 
 ```mermaid
 flowchart LR
-    Client["Operator, script, or AI client"] -->|"ROS actions or MCP tools"| PACOM["PACOM<br/>Route, tasks, battery, motion handoff"]
-    PACOM -->|"Navigate, dock, undock"| Nav2["Nav2<br/>Planning and motion"]
-    PACOM -->|"Run task after arrival"| Task["Stop task executable"]
+    Client["Operator, script, or AI client"] -->|"ROS actions or MCP tools"| Commander["Patrol Commander<br/>Route, tasks, battery, motion handoff"]
+    Commander -->|"Navigate, dock, undock"| Nav2["Nav2<br/>Planning and motion"]
+    Commander -->|"Run task after arrival"| Task["Stop task executable"]
 ```
 
 MCP is an optional adapter that exposes these controls as tools. Start with
@@ -110,12 +143,12 @@ available stops.
 | --- | --- |
 | Redirect patrol to a named stop | `restart_patrol_at_stop` |
 | Pause patrol and take motion control | `pause_patrol` |
-| Return control to PACOM and continue or select a stop | `resume_patrol` |
+| Return control to Patrol Commander and continue or select a stop | `resume_patrol` |
 | List bays and their staging poses | `list_charging_docks` |
 | Charge at a named bay, then continue or stay docked | `dock_and_charge` |
 | Preview a route or issue a one-off goal while paused | `plan_nav_route`, `set_nav_goal` |
 
-To try MCP locally, use the same ROS domain and discovery settings as PACOM.
+To try MCP locally, use the same ROS domain and discovery settings as Patrol Commander.
 
 ```bash
 sudo apt install python3-venv python3-geographiclib
@@ -135,7 +168,7 @@ connection. [MCP setup and command details](https://github.com/slgrobotics/turtl
 ## Run outdoors with GPS
 
 Use geographic mode when the places you want to visit are known by latitude
-and longitude. In PACOM's YAML parameters, set `coordinate_mode: "gps"`.
+and longitude. In Patrol Commander's YAML parameters, set `coordinate_mode: "gps"`.
 The default `"xy"` mode uses `x_map_frame_m`, `y_map_frame_m`, and optional
 `yaw_map_frame_deg`, measured counterclockwise from map +X.
 
@@ -146,8 +179,8 @@ The default `"xy"` mode uses `x_map_frame_m`, `y_map_frame_m`, and optional
 
 Use decimal degrees for latitude and longitude. The optional
 `yaw_true_north_deg` is a compass bearing measured clockwise from true north.
-PACOM uses your localization stack's `/fromLL` service to project each GPS
-stop into Nav2's `map` frame. If the service is unavailable, PACOM waits and
+Patrol Commander uses your localization stack's `/fromLL` service to project each GPS
+stop into Nav2's `map` frame. If the service is unavailable, Patrol Commander waits and
 retries with periodic warnings. GPS mode requires a valid projection for each
 goal.
 
@@ -160,9 +193,9 @@ and longitude. The Dragger docking catalogue has its own GPS mode.
 
 ## Technical reference
 
-PACOM runs its own mission behavior tree. It sends ROS actions to Nav2 for
+Patrol Commander runs its own mission behavior tree. It sends ROS actions to Nav2 for
 navigation, docking, and undocking. The MCP server runs separately and
-forwards mission commands to PACOM. Its route preview asks Nav2's planner
+forwards mission commands to Patrol Commander. Its route preview asks Nav2's planner
 for a path without moving the robot. A successful
 `restart_patrol_at_stop` means Nav2 accepted the new goal.
 `set_nav_goal` waits for arrival.
@@ -170,10 +203,10 @@ for a path without moving the robot. A successful
 ### Tasks at stops
 
 Add `RunPatrolTask` after `NavigateToRoom` in the tree. Use the same stop ID
-in the task catalogue. PACOM runs the listed executables in YAML order.
+in the task catalogue. Patrol Commander runs the listed executables in YAML order.
 Each executable owns its task-specific settings. Typical tasks announce a
 stop, rotate for a scan, or operate an arm. Keep navigation and docking goals
-under PACOM control. Motion tasks should stop cleanly when interrupted.
+under Patrol Commander control. Motion tasks should stop cleanly when interrupted.
 [Task configuration and script interface](https://github.com/slgrobotics/turtlebot3-autonomous-patrol/blob/lyrical/README.md#run-custom-scripts-at-patrol-stops)
 
 ### Automatic docking and charging
@@ -181,14 +214,14 @@ under PACOM control. Motion tasks should stop cleanly when interrupted.
 Configure `patrol_docks_file` and bring up a compatible Nav2 docking stack.
 Use the same dock IDs in the patrol and docking configurations. Supply a
 normalized battery reading on `/battery/battery_state`. The low and full
-thresholds in PACOM's YAML are fractions from 0 to 1.
+thresholds in Patrol Commander's YAML are fractions from 0 to 1.
 
-Below the low threshold, PACOM interrupts patrol and tries an eligible bay.
+Below the low threshold, Patrol Commander interrupts patrol and tries an eligible bay.
 It waits for the charge target or a battery `FULL` report. After undocking,
-it returns to the interrupted stop. For recoverable failures, PACOM can
+it returns to the interrupted stop. For recoverable failures, Patrol Commander can
 retry a bay and move on to other candidates. When that list is exhausted,
 it waits 30 seconds before trying again. If the battery recovers during the
-hold, PACOM waits for motion to stop and undocks if needed before resuming.
+hold, Patrol Commander waits for motion to stop and undocks if needed before resuming.
 An unconfirmed stop can keep patrol held.
 [Dock selection and configuration](https://github.com/slgrobotics/turtlebot3-autonomous-patrol/blob/lyrical/README.md#automatic-docking-and-charging)
 
@@ -206,7 +239,7 @@ An unconfirmed stop can keep patrol held.
 
 See the [full README](https://github.com/slgrobotics/turtlebot3-autonomous-patrol/blob/lyrical/README.md)
 for the ROS interfaces, MCP tool arguments, and implementation details.
-This project builds on [Omar Ads' original TurtleBot3 Autonomous Patrol](https://github.com/OmarAds2002/turtlebot3-autonomous-patrol).
+This project builds on [Omar Ads' original patrol package](https://github.com/OmarAds2002/turtlebot3-autonomous-patrol).
 
 -----------------------
 
