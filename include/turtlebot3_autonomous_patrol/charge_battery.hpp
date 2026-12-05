@@ -221,8 +221,9 @@ public:
     manual_ = stay_docked_ = false;
     if (candidates_.empty())
     {
-      return hold("set patrol_docks_file to enable docking");
+      return hold("set patrol_docks_file to enable docking", HoldRecovery::WhenCharged);
     }
+    hold_reason_.clear();
     failure_after_recharge_stop_.clear();
     order_.clear();
     candidate_index_ = 0;
@@ -266,7 +267,7 @@ public:
         case Phase::StopRecharge: return confirm_recharge_stopped();
         case Phase::WaitForUndock: return start_undocking();
         case Phase::Undock: return check_undocking();
-        case Phase::Hold: return BT::NodeStatus::RUNNING;
+        case Phase::Hold: return recover_hold();
       }
     }
     catch (const std::exception& error)
@@ -330,6 +331,8 @@ private:
   enum class Phase {
     Plan, WaitForDock, Dock, RetryRejected, Retry, PreStage, Charge, StopRecharge, WaitForUndock, Undock, Hold
   };
+
+  enum class HoldRecovery { Blocked, WhenCharged, RetryDocks, UndockWhenCharged };
 
   template<class T>
   static T parameter(const rclcpp::Node::SharedPtr& node, const char* name, const T& fallback)
@@ -498,7 +501,8 @@ private:
     if (manual_) return hold(reason);
     if (++candidate_index_ == order_.size())
     {
-      return hold("all eligible dock candidates exhausted");
+      return hold("all eligible dock candidates exhausted; last failure: " + reason,
+                  HoldRecovery::RetryDocks);
     }
     return select_candidate();
   }
@@ -713,14 +717,21 @@ private:
   template<class Result>
   static std::string error_message(const Result& result)
   {
-    if (!result.result)
+    if (result.result && (result.result->error_code != 0 || !result.result->error_msg.empty()))
     {
-      return "no action result";
+      const auto code = "error " + std::to_string(result.result->error_code);
+      return result.result->error_msg.empty() ? code : code + ": " + result.result->error_msg;
     }
-    return "error " + std::to_string(result.result->error_code) + " " + result.result->error_msg;
+    switch (result.code)
+    {
+      case rclcpp_action::ResultCode::ABORTED: return "action aborted without an error detail";
+      case rclcpp_action::ResultCode::CANCELED: return "action canceled";
+      default: return result.result ? "action reported failure without an error detail" :
+                                      "no action result";
+    }
   }
 
-  BT::NodeStatus hold(const std::string& reason)
+  BT::NodeStatus hold(const std::string& reason, HoldRecovery recovery = HoldRecovery::Blocked)
   {
     if (manual_)
     {
@@ -730,14 +741,84 @@ private:
       return BT::NodeStatus::FAILURE;
     }
     preparation_.halt();
-    cancel(plan_client_, plan_);
-    cancel(dock_client_, dock_);
-    cancel(navigate_client_, pre_stage_);
-    cancel(undock_client_, undock_);
+    request_stop(plan_client_, plan_);
+    request_stop(dock_client_, dock_);
+    request_stop(navigate_client_, pre_stage_);
+    request_stop(undock_client_, undock_);
     stop_recharge();
     phase_ = Phase::Hold;
     hold_reason_ = reason;
-    BTLogger::log("ChargeBattery: patrol held — " + reason + ". Check Seggy before restarting patrol.");
+    hold_recovery_ = recovery;
+    deadline_ = Clock::now() + std::chrono::seconds(30);
+    BTLogger::log("ChargeBattery: patrol held — " + reason);
+    return BT::NodeStatus::RUNNING;
+  }
+
+  BT::NodeStatus recover_hold()
+  {
+    if (hold_recovery_ == HoldRecovery::Blocked)
+    {
+      return BT::NodeStatus::RUNNING;
+    }
+
+    // Keep canceled actions until their results arrive. A dock goal can succeed
+    // while its cancellation is in flight, in which case we must undock.
+    bool docked = hold_recovery_ == HoldRecovery::UndockWhenCharged;
+    const bool docking_pending = cleanup_request(dock_, docked, true);
+    const bool undocking_pending = cleanup_request(undock_, docked, false);
+    const bool staging_pending = cleanup_request(pre_stage_, docked, std::nullopt);
+    const bool planning_pending = cleanup_request(plan_, docked, std::nullopt);
+    if (docked)
+    {
+      hold_recovery_ = HoldRecovery::UndockWhenCharged;
+    }
+    if (docking_pending || undocking_pending || staging_pending || planning_pending ||
+        patrol_navigation_->stop_state() != PatrolNavigation::StopState::Ready)
+    {
+      return BT::NodeStatus::RUNNING;
+    }
+
+    Battery battery;
+    {
+      std::lock_guard<std::mutex> lock(battery_mutex_);
+      if (!battery_.present || Clock::now() - battery_time_ >= std::chrono::seconds(10))
+      {
+        return BT::NodeStatus::RUNNING;
+      }
+      battery = battery_;
+    }
+    const bool full = battery.power_supply_status == Battery::POWER_SUPPLY_STATUS_FULL;
+    const bool valid = std::isfinite(battery.percentage) &&
+                       battery.percentage >= 0 && battery.percentage <= 1;
+    if (full || (valid && battery.percentage >= full_threshold_))
+    {
+      if (docked)
+      {
+        if (recharge_stop_)
+        {
+          begin_recharge_stop();
+        }
+        else
+        {
+          prepare_to_undock();
+        }
+        return BT::NodeStatus::RUNNING;
+      }
+      if (battery.power_supply_status != Battery::POWER_SUPPLY_STATUS_CHARGING)
+      {
+        hold_reason_.clear();
+        BTLogger::log("ChargeBattery: battery recovered during hold, resuming patrol");
+        return BT::NodeStatus::SUCCESS;
+      }
+    }
+    else if (valid && hold_recovery_ == HoldRecovery::RetryDocks &&
+             (battery.power_supply_status == Battery::POWER_SUPPLY_STATUS_DISCHARGING ||
+              battery.power_supply_status == Battery::POWER_SUPPLY_STATUS_NOT_CHARGING) &&
+             Clock::now() >= deadline_)
+    {
+      BTLogger::log("ChargeBattery: retrying the dock catalogue after hold");
+      return onStart();
+    }
     return BT::NodeStatus::RUNNING;
   }
 
@@ -745,7 +826,9 @@ private:
   {
     const auto reason = "docking failed: " + error_message(result);
     const auto code = result.result ? result.result->error_code : Dock::Result::UNKNOWN;
-    const bool recoverable = code == Dock::Result::FAILED_TO_STAGE ||
+    // Nav2 can abort a preempted dock goal with its default, empty result.
+    const bool recoverable = (result.result && code == 0 && result.result->error_msg.empty()) ||
+      code == Dock::Result::FAILED_TO_STAGE ||
       code == Dock::Result::FAILED_TO_DETECT_DOCK || code == Dock::Result::FAILED_TO_CONTROL ||
       code == Dock::Result::FAILED_TO_CHARGE || code == Dock::Result::TIMEOUT;
     if (result.code != rclcpp_action::ResultCode::ABORTED || !recoverable ||
@@ -952,7 +1035,7 @@ private:
     }
     if (Clock::now() >= deadline_)
     {
-      return hold("docking timed out");
+      return hold("docking timed out", HoldRecovery::RetryDocks);
     }
 
     BTLogger::log(std::string("ChargeBattery: ") + dock_stage(stage) +
@@ -998,11 +1081,11 @@ private:
     }
     if (!charge_confirmed_ && now - charge_started_ >= std::chrono::seconds(30))
     {
-      return hold("charging was not confirmed at the dock");
+      return hold("charging was not confirmed at the dock", HoldRecovery::UndockWhenCharged);
     }
     if (now >= deadline_)
     {
-      return hold("battery did not reach the charge target before timeout");
+      return hold("battery did not reach the charge target before timeout", HoldRecovery::UndockWhenCharged);
     }
     return BT::NodeStatus::RUNNING;
   }
@@ -1161,6 +1244,7 @@ private:
   bool stay_docked_{false};
   bool manually_docked_{false};
   Phase phase_{Phase::Hold};
+  HoldRecovery hold_recovery_{HoldRecovery::Blocked};
   Clock::time_point deadline_{};
   Clock::time_point charge_started_{};
   Clock::time_point recharge_stop_requested_{};
