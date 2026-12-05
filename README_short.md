@@ -22,14 +22,20 @@ Back to [Main Project Home](https://github.com/slgrobotics/articubot_one/wiki)
 
 ## What is this package for?
 
-Give a robot a list of places to visit and a job to do at each one. It can
-check four rooms, announce when it reaches each room, and go to a charger
-when its battery is low. After charging, it can return to the stop it was
-working on.
+Patrol Commander lets a large language model (LLM) tell a robot what to do
+at the patrol level. For example, an LLM can say “restart the patrol at the
+loading door” or “charge at the V-bay, then continue the route.” Through MCP,
+the LLM can look up stop and dock names, send the request, and check what
+happened.
 
-Patrol Commander runs that routine. You can ask it to go back
-to a named stop, pause the route, or go to a charging dock. It remembers the
-patrol while it handles your request.
+Each layer handles a different job. Patrol Commander manages the route,
+stop tasks, battery, and handoffs between jobs. Nav2 plans and drives to
+individual goals. Velocity commands on `cmd_vel` tell the robot how fast to
+move and turn. A patrol-level request lets the LLM give the robot a job in
+terms of places and actions while the robot stack handles the driving.
+
+Patrol Commander can also run a route on its own. It visits the configured
+stops, runs their tasks, and can dock to recharge when the battery is low.
 
 ## Try it in simulation
 
