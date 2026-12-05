@@ -4,6 +4,8 @@ Back to [Main Project Home](https://github.com/slgrobotics/articubot_one/wiki)
 
 # Patrol Commander
 
+> **Note:** this is an AI digest of more complete documents - [README](https://github.com/slgrobotics/turtlebot3-autonomous-patrol/blob/lyrical/README.md) and [README_patrol](https://github.com/slgrobotics/articubot_one/blob/lyrical/README_patrol.md)
+
 **Contents:**
 
 - [What is this package for?](#what-is-this-package-for)
@@ -22,6 +24,9 @@ Back to [Main Project Home](https://github.com/slgrobotics/articubot_one/wiki)
 
 ## What is this package for?
 
+Patrol Commander can run a route on its own. It visits the configured
+stops, runs their tasks, and can dock to recharge when the battery is low.
+
 Patrol Commander lets a large language model (LLM) tell a robot what to do
 at the patrol level. For example, an LLM can say “restart the patrol at the
 loading door” or “charge at the V-bay, then continue the route.” Through MCP,
@@ -34,15 +39,26 @@ individual goals. Velocity commands on `cmd_vel` tell the robot how fast to
 move and turn. A patrol-level request lets the LLM give the robot a job in
 terms of places and actions while the robot stack handles the driving.
 
-Patrol Commander can also run a route on its own. It visits the configured
-stops, runs their tasks, and can dock to recharge when the battery is low.
+**Patrol Commander owns the mission. Nav2 handles the driving.** A request
+such as “restart at the loading door” tells Patrol Commander what to do with
+the route. It handles the handoff from the current goal and sends the next goal to Nav2.
+Nav2 plans the path, drives around obstacles, and handles the docking approach.
+This division gives a person, script, or AI client the same patrol-level
+controls.
+
+```mermaid
+flowchart LR
+    Client["Operator, script, or AI client"] -->|"ROS actions or MCP tools"| Commander["Patrol Commander<br/>Route, tasks, battery, motion handoff"]
+    Commander -->|"Navigate, dock, undock"| Nav2["Nav2<br/>Planning and motion"]
+    Commander -->|"Run task after arrival"| Task["Stop task executable"]
+```
 
 ## Try it in simulation
 
 The examples use a built ROS 2 Lyrical workspace with Nav2, Gazebo Jetty,
 and the Articubot robot packages. Follow the workspace setup in the project
 guide before launching either robot.
-[Workspace setup](https://github.com/slgrobotics/articubot_one/blob/lyrical/README_patrol.md)
+[Workspace setup](https://github.com/slgrobotics/articubot_one/blob/lyrical/README_patrol.md#build-the-patrol-package)
 
 ### Seggy indoors
 
@@ -127,20 +143,6 @@ Use the Dragger files as a complete example.
 
 ## Control the patrol
 
-**Patrol Commander owns the mission. Nav2 handles the driving.** A request
-such as “restart at the loading door” tells Patrol Commander what to do with
-the route. It handles the handoff from the current goal and sends the next goal to Nav2.
-Nav2 plans the path, drives around obstacles, and handles the docking approach.
-This division gives a person, script, or AI client the same patrol-level
-controls.
-
-```mermaid
-flowchart LR
-    Client["Operator, script, or AI client"] -->|"ROS actions or MCP tools"| Commander["Patrol Commander<br/>Route, tasks, battery, motion handoff"]
-    Commander -->|"Navigate, dock, undock"| Nav2["Nav2<br/>Planning and motion"]
-    Commander -->|"Run task after arrival"| Task["Stop task executable"]
-```
-
 MCP is an optional adapter that exposes these controls as tools. Start with
 `get_patrol_status` and `list_patrol_stops` to see the robot's state and
 available stops.
@@ -153,6 +155,8 @@ available stops.
 | List bays and their staging poses | `list_charging_docks` |
 | Charge at a named bay, then continue or stay docked | `dock_and_charge` |
 | Preview a route or issue a one-off goal while paused | `plan_nav_route`, `set_nav_goal` |
+
+> **Tip:** See full list of MCP tools [here](https://github.com/slgrobotics/turtlebot3-autonomous-patrol/blob/lyrical/README.md#mcp-tools)
 
 To try MCP locally, use the same ROS domain and discovery settings as Patrol Commander.
 
